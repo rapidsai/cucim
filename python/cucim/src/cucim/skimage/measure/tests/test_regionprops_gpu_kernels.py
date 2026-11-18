@@ -2561,3 +2561,139 @@ def test_regionprops_bbox_coords_positional_props_dict():
     assert_array_equal(props["num_pixels"], expected)
     with pytest.raises(TypeError):
         regionprops_bbox_coords(labels, max_label, True, 16, True, props)
+
+
+def _exact_mean_std(values, ddof):
+    """Mean and standard deviation of integers or floats, computed with
+    Python fractions (exact up to the final square root)."""
+    from fractions import Fraction
+
+    v = [
+        Fraction(int(x))
+        if isinstance(x, (int, np.integer))
+        else Fraction(float(x))
+        for x in values
+    ]
+    n = len(v)
+    mean = sum(v) / n
+    var = sum((x - mean) ** 2 for x in v) / (n - ddof)
+    # square root with 40 digits, beyond the float range if needed
+    import decimal
+
+    ctx = decimal.Context(prec=40, Emax=10**6, Emin=-(10**6))
+    std = ctx.sqrt(ctx.divide(decimal.Decimal(var.numerator), var.denominator))
+    return float(mean), float(std)
+
+
+@pytest.mark.parametrize("sample_std", [False, True])
+@pytest.mark.parametrize(
+    "dtype, values",
+    [
+        # the first-pass sum of 64-bit values wrapped in 64 bits
+        (np.uint64, [2**63, 2**63 + 4096]),
+        (np.int64, [2**62, 2**62 + 4096]),
+        (np.uint64, [2**64 - 2, 2**64 - 1, 2**64 - 1]),
+        (np.int64, [-(2**63), -(2**63) + 1, -(2**63) + 3]),
+        (np.uint64, [2**63 + 1, 2**63 + 2, 2**63 + 3, 2**63 + 5] * 25),
+        (np.int64, [2**62 - 7, 2**62 + 7] * 50),
+        (np.uint32, [2**32 - 1, 2**32 - 2, 2**32 - 5]),
+        (np.int32, [-(2**31), -(2**31) + 2]),
+    ],
+)
+def test_intensity_std_wide_integers(dtype, values, sample_std):
+    """Wide integers: deviations from an integer anchor are exact, so small
+    differences of huge values keep their digits."""
+    image = cp.asarray(np.array([values], dtype=dtype))
+    labels = cp.ones(image.shape, dtype=cp.uint8)
+    props = regionprops_intensity_std(labels, image, sample_std=sample_std)
+    mean, std = _exact_mean_std(values, int(sample_std))
+    assert_allclose(props["intensity_std"], [std], rtol=1e-12)
+    assert_allclose(props["intensity_mean"], [mean], rtol=1e-15)
+
+
+@pytest.mark.parametrize("sample_std", [False, True])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1e308, 1e308],  # the first-pass sum overflows
+        [1.2e308, -1.2e308],  # (sample std 1.7e308, still finite)
+        [1e155, -1e155],  # the squared deviations overflow
+        [1e200, 3e200, 2e200],
+        [-1e300, -1e300, 1e300],
+        [1e-300, 3e-300],  # the squared deviations underflow
+        [5e-324, 1e-323, 2e-323],  # subnormal
+        [1e12 - 1, 1e12 + 1],
+    ],
+)
+def test_intensity_std_extreme_floats(values, sample_std):
+    """Finite float64 regions near the limits of the range: scaled by a power
+    of two in the second pass (the results are checked against exact
+    rational arithmetic, independently of numpy's unscaled reduction)."""
+    image = cp.asarray(np.array([values], dtype=np.float64))
+    labels = cp.ones(image.shape, dtype=cp.uint8)
+    props = regionprops_intensity_std(labels, image, sample_std=sample_std)
+    mean, std = _exact_mean_std(values, int(sample_std))
+    assert cp.isfinite(props["intensity_std"]).all()
+    assert_allclose(props["intensity_std"], [std], rtol=1e-12)
+    assert_allclose(props["intensity_mean"], [mean], rtol=1e-12)
+
+
+def test_intensity_std_extreme_floats_many_labels():
+    """Scaled and unscaled regions in one image keep their own scales."""
+    rng = np.random.default_rng(3)
+    values = np.concatenate(
+        [
+            rng.normal(1e300, 1e298, 64),
+            rng.normal(5.0, 0.25, 64),
+            rng.normal(-1e-299, 1e-301, 64),
+        ]
+    )
+    labels = np.repeat(np.arange(1, 4), 64).astype(np.uint8)
+    props = regionprops_intensity_std(
+        cp.asarray(labels[np.newaxis]), cp.asarray(values[np.newaxis])
+    )
+    for lab in range(3):
+        mean, std = _exact_mean_std(values[lab * 64 : (lab + 1) * 64], 0)
+        assert_allclose(props["intensity_std"][lab], std, rtol=1e-12)
+        assert_allclose(props["intensity_mean"][lab], mean, rtol=1e-12)
+
+
+@pytest.mark.parametrize("image_dtype", [cp.float32, cp.float64])
+@pytest.mark.parametrize("sample_std", [False, True])
+def test_intensity_std_nonfinite_single_pixel(image_dtype, sample_std):
+    # numpy.std of a single NaN or infinite value is NaN
+    labels = cp.asarray([[1, 2, 3, 4]], dtype=cp.uint8)
+    image = cp.asarray([[cp.nan, cp.inf, -cp.inf, 2.0]], dtype=image_dtype)
+    std = regionprops_intensity_std(labels, image, sample_std=sample_std)[
+        "intensity_std"
+    ]
+    expected = [
+        np.std(np.array([v]), ddof=int(sample_std))
+        for v in (np.nan, np.inf, -np.inf, 2.0)
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert_allclose(std, expected, equal_nan=True)
+
+
+def test_intensity_mean_wide_integers():
+    """The mean alone (one pass) of 64-bit values no longer wraps."""
+    image = cp.asarray(np.array([[2**63, 2**63 + 4096]], dtype=np.uint64))
+    labels = cp.ones(image.shape, dtype=cp.uint8)
+    props = regionprops_intensity_mean(labels, image, mean_dtype=cp.float64)
+    assert_allclose(props["intensity_mean"], [2**63 + 2048], rtol=1e-15)
+
+
+@pytest.mark.parametrize("position", [0, 37, 4095, 8191])
+def test_intensity_std_extreme_value_in_large_region(position):
+    """One extreme value anywhere in a large region sets the scaling flag
+    (also from lanes whose last run is flushed by another lane of the
+    warp)."""
+    rng = np.random.default_rng(position)
+    values = rng.normal(0.0, 1.0, 8192)
+    values[position] = 1e200
+    labels = cp.ones((1, 8192), dtype=cp.uint8)
+    props = regionprops_intensity_std(labels, cp.asarray(values[np.newaxis]))
+    mean, std = _exact_mean_std(values, 0)
+    assert_allclose(props["intensity_std"], [std], rtol=1e-12)
+    assert_allclose(props["intensity_mean"], [mean], rtol=1e-12)

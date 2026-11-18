@@ -47,6 +47,7 @@ def _get_img_sums_code(
     compute_num_pixels=True,
     compute_sum=True,
     compute_sum_sq=False,
+    check_extreme=False,
 ):
     """
     Notes
@@ -56,6 +57,10 @@ def _get_img_sums_code(
         - num_pixels : the number of pixels in the run
         - img_sum{c}, img_sum_sq{c} : sums of the intensities of channel c
             and of their squares
+        - extreme_seen : (if `check_extreme`) whether a finite value of
+            magnitude above 2**480 or nonzero below 2**-480 was seen; such a
+            value sets the output flag ``extreme[0]`` with an atomic (see
+            `_STD_SCALE_EXPONENT`)
 
     Output variables written to:
 
@@ -101,6 +106,21 @@ def _get_img_sums_code(
           img_sum{c} += v;"""
             source_flush += f"""
           atomicAdd(&sums[{nc}(lab - 1) + {c}], img_sum{c});"""
+        if check_extreme:
+            e = _STD_SCALE_EXPONENT
+            # integer test of the exponent field (FP64 instructions are slow
+            # on many GPUs): biased exponent outside [1023 - e, 1023 + e],
+            # excluding zero (all bits 0 but the sign) and inf/NaN (0x7ff)
+            source_operation += f"""
+          {{
+            unsigned long long bits = __double_as_longlong(
+                static_cast<double>(v));
+            unsigned int ex = static_cast<unsigned int>(bits >> 52) & 0x7ffu;
+            if (ex - {1023 - e}u > {2 * e}u && ex != 0x7ffu
+                && (bits << 1) != 0ull) {{
+              extreme_seen = 1u;
+            }}
+          }}"""
         if compute_sum_sq:
             reduce.append((f"img_sum_sq{c}", "sum"))
             source_pre += f"""
@@ -111,14 +131,32 @@ def _get_img_sums_code(
           img_sum_sq{c} += v * v;"""
             source_flush += f"""
           atomicAdd(&sumsqs[{nc}(lab - 1) + {c}], img_sum_sq{c});"""
+    if check_extreme:
+        # combined across the warp like the sums, so that the flags of lanes
+        # that do not flush their last run are kept
+        reduce.append(("extreme_seen", "max"))
+        source_pre += """
+    unsigned int extreme_seen;"""
+        source_start += """
+          extreme_seen = 0u;"""
+        source_flush += """
+          if (extreme_seen) atomicOr(&extreme[0], 1u);"""
     return source_pre, source_start, source_operation, source_flush, reduce
 
 
-def _get_centered_sums_code(num_channels=1):
+def _get_centered_sums_code(num_channels=1, integer_anchor=False, scaled=False):
     """Code of the second pass of the standard deviation.
 
-    Accumulates, per run of a label, the sum of the deviations from the mean
-    of the region and the sum of their squares (in double precision).
+    Accumulates, per run of a label, the sum of the deviations from the
+    region's anchor (a value near its mean) and the sum of their squares (in
+    double precision).
+
+    For integer images (`integer_anchor`), the anchor is an integer of the
+    image's 64-bit type and each deviation is computed exactly as an unsigned
+    difference before the conversion to double, so differences of large
+    integers keep their low digits. For floating-point images, if `scaled`,
+    each value is multiplied by the region's power of two `inv` (1 unless its
+    values could overflow or underflow when squared), which is exact.
 
     Output variables written to:
 
@@ -136,14 +174,46 @@ def _get_centered_sums_code(num_channels=1):
     for c in range(num_channels):
         reduce.append((f"d_sum{c}", "sum"))
         reduce.append((f"d_sq{c}", "sum"))
-        source_pre += f"""
-    double m{c}, d_sum{c}, d_sq{c};"""
-        # the first run of a warp can be background (lab == 0)
-        source_start += f"""
-          m{c} = lab != 0 ? means[{nc}(lab - 1) + {c}] : 0.0;
+        if integer_anchor:
+            source_pre += f"""
+    A m{c};
+    double d_sum{c}, d_sq{c};"""
+            # the first run of a warp can be background (lab == 0)
+            source_start += f"""
+          m{c} = lab != 0 ? anchors[{nc}(lab - 1) + {c}] : A(0);
           d_sum{c} = 0;
           d_sq{c} = 0;"""
-        source_operation += f"""
+            source_operation += f"""
+          {{
+            A xv = static_cast<A>({image_value(c)});
+            dv = xv >= m{c}
+                ? static_cast<double>(static_cast<unsigned long long>(xv)
+                                      - static_cast<unsigned long long>(m{c}))
+                : -static_cast<double>(static_cast<unsigned long long>(m{c})
+                                       - static_cast<unsigned long long>(xv));
+          }}
+          d_sum{c} += dv;
+          d_sq{c} += dv * dv;"""
+        elif scaled:
+            source_pre += f"""
+    double m{c}, s{c}, d_sum{c}, d_sq{c};"""
+            source_start += f"""
+          m{c} = lab != 0 ? anchors[{nc}(lab - 1) + {c}] : 0.0;
+          s{c} = lab != 0 ? inv_scales[{nc}(lab - 1) + {c}] : 1.0;
+          d_sum{c} = 0;
+          d_sq{c} = 0;"""
+            source_operation += f"""
+          dv = static_cast<double>({image_value(c)}) * s{c} - m{c};
+          d_sum{c} += dv;
+          d_sq{c} += dv * dv;"""
+        else:
+            source_pre += f"""
+    double m{c}, d_sum{c}, d_sq{c};"""
+            source_start += f"""
+          m{c} = lab != 0 ? anchors[{nc}(lab - 1) + {c}] : 0.0;
+          d_sum{c} = 0;
+          d_sq{c} = 0;"""
+            source_operation += f"""
           dv = static_cast<double>({image_value(c)}) - m{c};
           d_sum{c} += dv;
           d_sq{c} += dv * dv;"""
@@ -155,15 +225,21 @@ def _get_centered_sums_code(num_channels=1):
 
 @cp.memoize(for_each_device=True)
 def get_intensity_centered_kernel(
-    image_dtype, num_channels=1, pixels_per_thread=8
+    image_dtype, num_channels=1, pixels_per_thread=8, scaled=False
 ):
-    """Second pass of the standard deviation: sums about the region means.
+    """Second pass of the standard deviation: sums about the region anchors.
 
     The kernel has the inputs ``labels``, ``labels_size``, ``img`` and
-    ``means`` (float64, shape (max_label, num_channels)) and the outputs
-    ``dsums`` and ``dsqs`` (float64, the same shape, initialized to zero).
+    ``anchors`` (shape (max_label, num_channels): int64 or uint64 for integer
+    images, else float64, with ``inv_scales`` of the same shape if `scaled`) and the
+    outputs ``dsums`` and ``dsqs`` (float64, the same shape, initialized to
+    zero). See `_get_centered_sums_code`.
     """
-    pre, start, op, flush, reduce = _get_centered_sums_code(num_channels)
+    integer_anchor = _has_integer_anchor(image_dtype)
+    scaled = scaled and not integer_anchor
+    pre, start, op, flush, reduce = _get_centered_sums_code(
+        num_channels, integer_anchor=integer_anchor, scaled=scaled
+    )
     if num_channels == 1:
         pre += f"""
       cucim_sequential_reader<Y> img_reader(
@@ -176,12 +252,92 @@ def get_intensity_centered_kernel(
     source = _get_label_run_loop(
         pixels_per_thread, pre, start, op, flush, warp_reduce=reduce
     )
+    if integer_anchor:
+        inputs = (
+            "raw X labels, raw uint64 labels_size, raw Y img, raw A anchors"
+        )
+        kind = "int"
+    elif scaled:
+        inputs = (
+            "raw X labels, raw uint64 labels_size, raw Y img, "
+            "raw float64 anchors, raw float64 inv_scales"
+        )
+        kind = "scaled"
+    else:
+        inputs = (
+            "raw X labels, raw uint64 labels_size, raw Y img, "
+            "raw float64 anchors"
+        )
+        kind = "float"
     return cp.ElementwiseKernel(
-        "raw X labels, raw uint64 labels_size, raw Y img, raw float64 means",
+        inputs,
         "raw float64 dsums, raw float64 dsqs",
         source,
         preamble=_warp_includes,
-        name=f"cucim_intensity_centered_sums_batch{pixels_per_thread}",
+        name=f"cucim_intensity_centered_sums_{kind}_batch{pixels_per_thread}",
+    )
+
+
+@cp.memoize(for_each_device=True)
+def _get_integer_anchor_kernel():
+    """Integer anchor of each region: its rounded first-pass mean, clamped to
+    [minimum, maximum] (the minimum for empty regions, whose mean is NaN)."""
+    return cp.ElementwiseKernel(
+        "float64 m0, X mn, X mx",
+        "A a",
+        """
+        if (!(m0 > static_cast<double>(mn))) {
+          a = static_cast<A>(mn);
+        } else if (!(m0 < static_cast<double>(mx))) {
+          a = static_cast<A>(mx);
+        } else {
+          a = static_cast<A>(rint(m0));
+        }""",
+        name="cucim_intensity_integer_anchor",
+    )
+
+
+# Regions whose largest magnitude is above 2**480 (or below 2**-480) are
+# scaled by a power of two before squaring, so that the sums of the squared
+# deviations of up to 2**40 pixels neither overflow nor underflow.
+_STD_SCALE_EXPONENT = 480
+
+
+@cp.memoize(for_each_device=True)
+def _get_float_anchor_kernel():
+    """Anchor and power-of-two scale of each region (floating-point images).
+
+    Regions whose values could overflow (or underflow) when squared get the
+    scale 2**-k, k = the exponent of their largest magnitude, and the
+    scaled first-pass mean as anchor (the scaled midrange if the first-pass
+    sum overflowed). Other regions keep the first-pass mean and the scale 1,
+    so their arithmetic is unchanged. Non-finite values are not scaled.
+    """
+    e = _STD_SCALE_EXPONENT
+    return cp.ElementwiseKernel(
+        "float64 sum, C count, X mn, X mx",
+        "float64 a, float64 inv, int32 k",
+        f"""
+        double n = static_cast<double>(count);
+        double m0 = sum / n;
+        double lo = static_cast<double>(mn), hi = static_cast<double>(mx);
+        double big = fmax(fabs(lo), fabs(hi));
+        int e = 0;
+        if (isfinite(big) && (big > {2.0**e!r} || (big > 0.0 && big < {2.0**-e!r}))) {{
+          frexp(big, &e);
+          // (for subnormal magnitudes, 2**1000 is the largest safe factor)
+          if (e < -1000) e = -1000;
+        }}
+        k = e;
+        inv = ldexp(1.0, -e);
+        if (e == 0) {{
+          a = m0;
+        }} else if (isfinite(m0)) {{
+          a = m0 * inv;
+        }} else {{
+          a = 0.5 * (lo * inv) + 0.5 * (hi * inv);
+        }}""",
+        name="cucim_intensity_float_anchor",
     )
 
 
@@ -270,6 +426,9 @@ def _get_intensity_img_kernel_dtypes(image_dtype):
         c_sum_type = "uint64_t"
         dtype = cp.uint64
         if image_dtype.itemsize > 4:
+            # sums of 64-bit values would wrap in 64 bits: sum in double
+            c_sum_type = "double"
+            dtype = cp.float64
             min_max_dtype = cp.uint64
             c_min_max_type = "uint64_t"
         else:
@@ -279,6 +438,8 @@ def _get_intensity_img_kernel_dtypes(image_dtype):
         c_sum_type = "int64_t"
         dtype = cp.int64
         if image_dtype.itemsize > 4:
+            c_sum_type = "double"
+            dtype = cp.float64
             min_max_dtype = cp.int64
             c_min_max_type = "int64_t"
         else:
@@ -329,6 +490,7 @@ def get_intensity_measure_kernel(
     compute_min=False,
     compute_max=False,
     pixels_per_thread=8,
+    check_extreme=False,
 ):
     if compute_num_pixels:
         count_dtype = cp.dtype(cp.uint32 if int32_count else cp.uint64)
@@ -353,6 +515,7 @@ def get_intensity_measure_kernel(
                 compute_num_pixels=compute_num_pixels,
                 compute_sum=compute_sum,
                 compute_sum_sq=compute_sum_sq,
+                check_extreme=check_extreme,
             )
         )
     if any_min_max:
@@ -415,6 +578,9 @@ def get_intensity_measure_kernel(
         name += "_max"
     if compute_min or compute_max:
         name += f"{min_max_dtype.char}"
+    if check_extreme:
+        outputs.append("raw uint32 extreme")
+        name += "_ext"
     outputs = ", ".join(outputs)
     name += f"_batch{pixels_per_thread}"
     return cp.ElementwiseKernel(
@@ -476,6 +642,15 @@ def _regionprops_intensity(
     # Squared sums are exact for narrow integer inputs below the size bound.
     # For other images, take a second pass to compute the standard deviation.
     exact_std = compute_std and int32_count and _has_exact_sums(image_dtype)
+    two_pass_std = compute_std and not exact_std
+    # 64-bit integer images: the second pass needs each region's range for
+    # its integer anchor
+    integer_anchor = two_pass_std and _has_integer_anchor(image_dtype)
+    # float64 images: flag values that could overflow or underflow when
+    # squared (float32 values cannot)
+    check_extreme = two_pass_std and image_dtype == cp.float64
+    kernel_min = compute_min or integer_anchor
+    kernel_max = compute_max or integer_anchor
     outputs = []
     if compute_sums:
         if "num_pixels" in props_dict:
@@ -491,18 +666,21 @@ def _regionprops_intensity(
         if exact_std:
             sumsqs = cp.zeros(out_shape, dtype=sum_dtype)
             outputs.append(sumsqs)
-    if compute_min or compute_max:
+    if kernel_min or kernel_max:
         # use an appropriate data type supported by atomicMin and atomicMax
         range_min, range_max = _get_intensity_range(image_dtype)
         if min_max_dtype.kind == "f":
             # Empty rows retain the natural min/max reduction identities.
             range_min, range_max = -math.inf, math.inf
-        if compute_min:
+        if kernel_min:
             minimums = cp.full(out_shape, range_max, dtype=min_max_dtype)
             outputs.append(minimums)
-        if compute_max:
+        if kernel_max:
             maximums = cp.full(out_shape, range_min, dtype=min_max_dtype)
             outputs.append(maximums)
+    if check_extreme:
+        extreme = cp.zeros((1,), dtype=cp.uint32)
+        outputs.append(extreme)
 
     kernel = get_intensity_measure_kernel(
         int32_count=int32_count,
@@ -511,9 +689,10 @@ def _regionprops_intensity(
         compute_num_pixels=compute_num_pixels,
         compute_sum=compute_sums,
         compute_sum_sq=exact_std,
-        compute_min=compute_min,
-        compute_max=compute_max,
+        compute_min=kernel_min,
+        compute_max=kernel_max,
         pixels_per_thread=pixels_per_thread,
+        check_extreme=check_extreme,
     )
 
     # make a copy if the inputs are not already C-contiguous
@@ -550,26 +729,77 @@ def _regionprops_intensity(
             # The sum of squares minus the squared mean loses all accuracy
             # when the mean is large compared to the standard deviation
             # (relative error about eps * (mean / std)**2). Instead, sum the
-            # deviations from the means of the first pass in a second pass.
+            # deviations from an anchor near the mean of each region in a
+            # second pass (see _get_centered_sums_code).
             first_means = sums / counts_b
+            # (one host read, only for float64 images)
+            scaled = check_extreme and bool(extreme[0])
+            if integer_anchor:
+                anchor_dtype = (
+                    cp.int64 if image_dtype.kind == "i" else cp.uint64
+                )
+                anchors = cp.empty(out_shape, dtype=anchor_dtype)
+                _get_integer_anchor_kernel()(
+                    first_means, minimums, maximums, anchors
+                )
+                anchor_args = (anchors,)
+                anchor_values = anchors.astype(cp.float64)
+            elif scaled:
+                # some values could overflow or underflow when squared: get
+                # each region's range, then its anchor and power-of-two scale
+                range_min, range_max = _get_intensity_range(image_dtype)
+                mins = cp.full(out_shape, range_max, dtype=min_max_dtype)
+                maxs = cp.full(out_shape, range_min, dtype=min_max_dtype)
+                get_intensity_measure_kernel(
+                    image_dtype=image_dtype,
+                    num_channels=num_channels,
+                    compute_num_pixels=False,
+                    compute_sum=False,
+                    compute_min=True,
+                    compute_max=True,
+                    pixels_per_thread=pixels_per_thread,
+                )(
+                    label_image,
+                    label_image.size,
+                    intensity_image,
+                    mins,
+                    maxs,
+                    size=math.ceil(label_image.size / pixels_per_thread),
+                )
+                anchor_values, inv_scales, exponents = (
+                    _get_float_anchor_kernel()(sums, counts_b, mins, maxs)
+                )
+                anchor_args = (anchor_values, inv_scales)
+            else:
+                anchor_values = first_means
+                anchor_args = (anchor_values,)
             dsums = cp.zeros(out_shape, dtype=cp.float64)
             dsqs = cp.zeros(out_shape, dtype=cp.float64)
             centered_kernel = get_intensity_centered_kernel(
                 image_dtype=image_dtype,
                 num_channels=num_channels,
                 pixels_per_thread=pixels_per_thread,
+                scaled=scaled,
             )
             centered_kernel(
                 label_image,
                 label_image.size,
                 intensity_image,
-                first_means,
+                *anchor_args,
                 dsums,
                 dsqs,
                 size=math.ceil(label_image.size / pixels_per_thread),
             )
-            get_mean_std_kernel(sample_std)(
-                counts_b, sums, dsums, dsqs, means, stds
+            scale_args = (exponents,) if scaled else ()
+            get_mean_std_kernel(sample_std, scaled)(
+                counts_b,
+                sums,
+                anchor_values,
+                *scale_args,
+                dsums,
+                dsqs,
+                means,
+                stds,
             )
 
         means = means.astype(std_dtype, copy=False)
@@ -618,7 +848,7 @@ def regionprops_intensity_mean(
     )
 
 
-def _std_finalize_source(mean_code, ssd_code, sample_std):
+def _std_finalize_source(mean_code, ssd_code, sample_std, scaled=False):
     """Code that turns per-region sums into a mean and standard deviation.
 
     `mean_code` and `ssd_code` assign the double variables `mean` and `ssd`,
@@ -627,6 +857,12 @@ def _std_finalize_source(mean_code, ssd_code, sample_std):
     because rounding can leave a small negative `ssd` for constant regions;
     the clip is a comparison rather than max(), which is fmax in CUDA and
     would also replace a NaN (from NaN or inf values) by 0.
+
+    If `scaled`, `mean` and the standard deviation are in units of 2**k and
+    are multiplied by 2**k (the int32 input `k`).
+
+    The population standard deviation of a single pixel is 0, or NaN if its
+    value is not finite (as numpy.std).
     """
     if sample_std:
         few = """
@@ -642,41 +878,53 @@ def _std_finalize_source(mean_code, ssd_code, sample_std):
               s = CUDART_NAN;
             } else if (count == 1) {
               m = static_cast<double>(sum);
-              s = 0.0;
+              s = isfinite(m) ? 0.0 : CUDART_NAN;
             } else {"""
         divisor = "static_cast<double>(count)"
+    rescale = (
+        """
+              m = ldexp(m, k);
+              s = ldexp(s, k);"""
+        if scaled
+        else ""
+    )
     return f"""{few}
               double mean, ssd;
               {mean_code}
               {ssd_code}
               double v = ssd / {divisor};
               m = mean;
-              s = sqrt(v < 0.0 ? 0.0 : v);
+              s = sqrt(v < 0.0 ? 0.0 : v);{rescale}
             }}\n"""
 
 
 @cp.memoize(for_each_device=True)
-def get_mean_std_kernel(sample_std=False):
-    """Mean and standard deviation from the sums about the first-pass mean.
+def get_mean_std_kernel(sample_std=False, scaled=False):
+    """Mean and standard deviation from the sums about the region anchors.
 
-    With d = x - m0 for the first-pass mean m0, the mean is m0 + Σd / n and
-    the sum of squared deviations is Σd² - (Σd)² / n. Because Σd is nearly
-    zero, the result is accurate however large the mean is relative to the
-    standard deviation (the "corrected two-pass algorithm").
+    With d = x - a for the anchor a (near the mean: the first-pass mean, or
+    for integer images the nearest integer in the region's range), the mean
+    is a + Σd / n and the sum of squared deviations is Σd² - (Σd)² / n.
+    Because Σd is nearly zero, the result is accurate however large the mean
+    is relative to the standard deviation (the "corrected two-pass
+    algorithm"). If `scaled`, `anchor` and the sums are in units of 2**k
+    (the int32 input `k`).
     """
     source = _std_finalize_source(
         mean_code="""
               double n = static_cast<double>(count);
-              mean = static_cast<double>(sum) / n + dsum / n;""",
+              mean = anchor + dsum / n;""",
         ssd_code="ssd = dsq - dsum * dsum / n;",
         sample_std=sample_std,
+        scaled=scaled,
     )
+    k_input = "int32 k, " if scaled else ""
     return cp.ElementwiseKernel(
-        "X count, Y sum, float64 dsum, float64 dsq",
+        f"X count, Y sum, float64 anchor, {k_input}float64 dsum, float64 dsq",
         "float64 m, float64 s",
         source,
         preamble=_includes,
-        name=f"cucim_mean_std_twopass_{'sample' if sample_std else 'pop'}",
+        name=f"cucim_mean_std_twopass_{'scaled_' if scaled else ''}{'sample' if sample_std else 'pop'}",
     )
 
 
@@ -717,6 +965,14 @@ def get_exact_mean_std_kernel(sample_std=False):
         preamble=_includes,
         name=f"cucim_mean_std_exact_{'sample' if sample_std else 'pop'}",
     )
+
+
+def _has_integer_anchor(image_dtype):
+    """Whether the second pass of the standard deviation uses integer anchors
+    and exact differences: 64-bit integer images, whose values do not all
+    convert exactly to double (32-bit integers do)."""
+    image_dtype = cp.dtype(image_dtype)
+    return image_dtype.kind in "biu" and image_dtype.itemsize == 8
 
 
 def regionprops_intensity_std(
