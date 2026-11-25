@@ -160,17 +160,21 @@ def test_mask(level):
 
 
 @pytest.mark.parametrize("level", [0, None])
+@pytest.mark.filterwarnings("error:All-NaN slice encountered")
 def test_mask_shape(level):
+    image = cp.full(a.shape, cp.nan)
     bad_mask = np.ones((8, 7), dtype=bool)
     with pytest.raises(ValueError, match="shape"):
-        find_contours(cp.asarray(a), level, mask=cp.asarray(bad_mask))
+        find_contours(image, level, mask=cp.asarray(bad_mask))
 
 
 @pytest.mark.parametrize("level", [0, None])
+@pytest.mark.filterwarnings("error:All-NaN slice encountered")
 def test_mask_dtype(level):
+    image = cp.full(a.shape, cp.nan)
     bad_mask = np.ones((8, 8), dtype=np.uint8)
     with pytest.raises(TypeError, match="binary"):
-        find_contours(cp.asarray(a), level, mask=cp.asarray(bad_mask))
+        find_contours(image, level, mask=cp.asarray(bad_mask))
 
 
 def test_float():
@@ -573,5 +577,48 @@ def test_endpoint_on_vertex_after_rounding(
     expected = sk_find_contours(image, 0.0)
     result = find_contours(cp.asarray(image), 0.0)
     assert len(result) == len(expected)
+    for res, exp in zip(result, expected):
+        assert_array_equal(res, exp)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_unused_edge_with_large_extrapolation(transpose):
+    from skimage.measure import find_contours as sk_find_contours
+
+    # The first edge stays above 0.5. Extrapolation along that edge gives
+    # -2**51, which cannot be cast to the kernel's coordinate type (int).
+    image = np.array([[1.0, 1.0 + 2**-52], [0.0, 0.0]])
+    if transpose:
+        image = image.T
+    expected = sk_find_contours(image, 0.5)
+    result = find_contours(cp.asarray(image), 0.5)
+    assert len(result) == len(expected) == 1
+    assert_array_equal(result[0], expected[0])
+
+
+@pytest.mark.parametrize("output_kind", ["list", "packed", "packed_device"])
+@pytest.mark.parametrize("assembly_min_segments", [0, 10**9])
+@pytest.mark.parametrize("finite", [False, True])
+def test_nan_endpoints_stay_separate(
+    monkeypatch, output_kind, assembly_min_segments, finite
+):
+    from skimage.measure import find_contours as sk_find_contours
+
+    if finite:
+        # Finite values can give NaN coordinates when subtraction overflows.
+        m = np.finfo(np.float64).max
+        image = np.array([[-m, -m, -m], [-m, m, -m]])
+        level = m / 2
+    else:
+        image = np.array([[0.0, np.inf, 0.0], [0.0, 0.0, 0.0]])
+        level = 0.5
+    monkeypatch.setattr(
+        _fc, "_GPU_ASSEMBLY_MIN_SEGMENTS", assembly_min_segments
+    )
+    expected = sk_find_contours(image, level)
+    result = find_contours(cp.asarray(image), level, output_kind=output_kind)
+    if output_kind != "list":
+        result = _unpack_contours(*(cp.asnumpy(array) for array in result))
+    assert len(result) == len(expected) == 2
     for res, exp in zip(result, expected):
         assert_array_equal(res, exp)

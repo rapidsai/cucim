@@ -51,10 +51,20 @@ def test_wide_kernels_match_narrow(
 
 def test_too_many_segments_raises(monkeypatch):
     # lower the limit so that the 64-bit total of the segments exceeds it
-    image = _image((40, 37), seed=0)
+    image = cp.asarray(np.indices((5, 5)).sum(axis=0) % 2)
     monkeypatch.setattr(_find_contours, "_INT32_LIMIT", 10)
     monkeypatch.setattr(_find_contours, "_WIDE_LIMIT", 0)
-    with pytest.raises(ValueError, match="too large"):
+    with pytest.raises(ValueError, match="32 contour segments"):
+        find_contours(image, 0.5)
+
+
+@pytest.mark.parametrize("shape", [(2, 8), (8, 2)])
+def test_axis_size_limit(monkeypatch, shape):
+    # Exercise the axis guard without allocating an oversized array.
+    image = cp.zeros(shape, dtype=cp.float32)
+    monkeypatch.setattr(_find_contours, "_INT32_LIMIT", 8)
+    assert find_contours(image[:7, :7], 0.5) == []
+    with pytest.raises(ValueError, match="Each image axis"):
         find_contours(image, 0.5)
 
 

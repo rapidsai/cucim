@@ -123,28 +123,42 @@ __device__ inline long long fc_vertex_key(int rows, int cols, int r, int c)
     return n_horizontal + n_vertical + (long long)r * (long long)cols + (long long)c;
 }
 
-// The key of an endpoint follows from the emitted coordinate, not from the
-// interpolation fraction: a fraction strictly between 0 and 1 can still add up
-// to an exact grid coordinate (e.g. 1 + 1e-16 == 1), and two segments that
-// emit the same coordinate must get the same key.
-__device__ inline long long fc_horizontal_endpoint_key(
-    int rows, int cols, int r, int c, double emitted_c)
+// A NaN from interpolation never joins another endpoint in scikit-image.
+// Each edge appears at most once per cell. Give it a key unique to that cell
+// and edge, above the ordinary keys (which are bounded by three times the
+// pixel count for an image that fits in the launch grid).
+__device__ inline long long fc_nan_key(fc_idx cell, int edge)
 {
-    double floor_c = floor(emitted_c);
-    if (emitted_c == floor_c) {
-        return fc_vertex_key(rows, cols, r, (int)floor_c);
+    return (1LL << 62) + 4LL * cell + edge;
+}
+
+// Rounding can put the emitted coordinate on a vertex even for a fraction in
+// (0, 1). Compare with the two vertices directly: interpolation on an edge
+// that does not cross the level can give a coordinate far outside the cell.
+__device__ inline long long fc_horizontal_endpoint_key(
+    int rows, int cols, int r, int c, double emitted_c, fc_idx cell, int edge)
+{
+    if (emitted_c == (double)c) {
+        return fc_vertex_key(rows, cols, r, c);
     }
-    return fc_horizontal_key(rows, cols, r, c);
+    if (emitted_c == (double)(c + 1)) {
+        return fc_vertex_key(rows, cols, r, c + 1);
+    }
+    return fc_isnan(emitted_c) ? fc_nan_key(cell, edge) :
+                               fc_horizontal_key(rows, cols, r, c);
 }
 
 __device__ inline long long fc_vertical_endpoint_key(
-    int rows, int cols, int r, int c, double emitted_r)
+    int rows, int cols, int r, int c, double emitted_r, fc_idx cell, int edge)
 {
-    double floor_r = floor(emitted_r);
-    if (emitted_r == floor_r) {
-        return fc_vertex_key(rows, cols, (int)floor_r, c);
+    if (emitted_r == (double)r) {
+        return fc_vertex_key(rows, cols, r, c);
     }
-    return fc_vertical_key(rows, cols, r, c);
+    if (emitted_r == (double)(r + 1)) {
+        return fc_vertex_key(rows, cols, r + 1, c);
+    }
+    return fc_isnan(emitted_r) ? fc_nan_key(cell, edge) :
+                               fc_vertical_key(rows, cols, r, c);
 }
 
 __device__ inline void fc_write_keys(long long* segment_keys, int segment_id,
@@ -231,10 +245,10 @@ void fc_generate_segments(const double* image, const bool* mask,
     double right_r = (double)r0 + right_fraction;
     double right_c = (double)c1;
 
-    long long top_key = fc_horizontal_endpoint_key(rows, cols, r0, c0, top_c);
-    long long bottom_key = fc_horizontal_endpoint_key(rows, cols, r1, c0, bottom_c);
-    long long left_key = fc_vertical_endpoint_key(rows, cols, r0, c0, left_r);
-    long long right_key = fc_vertical_endpoint_key(rows, cols, r0, c1, right_r);
+    long long top_key = fc_horizontal_endpoint_key(rows, cols, r0, c0, top_c, idx, 0);
+    long long bottom_key = fc_horizontal_endpoint_key(rows, cols, r1, c0, bottom_c, idx, 1);
+    long long left_key = fc_vertical_endpoint_key(rows, cols, r0, c0, left_r, idx, 2);
+    long long right_key = fc_vertical_endpoint_key(rows, cols, r0, c1, right_r, idx, 3);
 
     if (square_case == 1) {
         fc_write_segment(segments, out_id, top_r, top_c, left_r, left_c);
@@ -485,10 +499,11 @@ def find_contours(
     Parameters
     ----------
     image : ndarray of shape (M, N) and dtype float
-        Input image in which to find contours.
+        Input image in which to find contours. Each axis can have at most
+        ``2**31 - 1`` samples. Interpolation uses float64, as in scikit-image.
     level : float, optional
         Value along which to find contours in the array. By default, the level
-        is set to (max(image) + min(image)) / 2
+        is set to (max(image) + min(image)) / 2, ignoring NaNs.
     fully_connected : str, {'low', 'high'}
          Indicates whether array elements below the given level value are to be
          considered fully-connected (and hence elements above the value will
@@ -639,13 +654,8 @@ def _validate_find_contours_inputs(
         raise ValueError("Only 2D CuPy arrays are supported.")
     if image.shape[0] < 2 or image.shape[1] < 2:
         raise ValueError("Input array must be at least 2x2.")
-
-    if level is None:
-        # as in scikit-image, evaluated in the dtype of the input
-        level = float((cp.nanmin(image) + cp.nanmax(image)) / 2.0)
-    else:
-        level = float(level)
-    image = cp.ascontiguousarray(image, dtype=cp.float64)
+    if max(image.shape) >= _INT32_LIMIT:
+        raise ValueError("Each image axis must have at most 2**31 - 1 samples.")
 
     if mask is not None:
         if not isinstance(mask, cp.ndarray) or mask.shape != image.shape:
@@ -654,6 +664,14 @@ def _validate_find_contours_inputs(
             )
         if not np.can_cast(mask.dtype, bool, casting="safe"):
             raise TypeError('Parameter "mask" must be a binary array.')
+
+    if level is None:
+        # as in scikit-image, evaluated in the dtype of the input
+        level = float((cp.nanmin(image) + cp.nanmax(image)) / 2.0)
+    else:
+        level = float(level)
+    image = cp.ascontiguousarray(image, dtype=cp.float64)
+    if mask is not None:
         mask = cp.ascontiguousarray(mask, dtype=cp.bool_)
 
     return (
