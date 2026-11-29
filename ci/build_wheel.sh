@@ -39,6 +39,15 @@ rapids-pip-retry install \
     --prefer-binary \
     -r /tmp/requirements-build.txt
 
+rapids-logger "Installing system build dependencies (openslide) on CI"
+if [[ "${CI:-false}" == "true" ]]; then
+    if type -f dnf > /dev/null 2>&1; then
+        dnf install -y --setopt=install_weak_deps=False openslide-devel
+    else
+        DEBIAN_FRONTEND=noninteractive apt update
+        DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends libopenslide-dev
+    fi
+fi
 sccache --zero-stats
 
 rapids-logger "pyenv rehash"
@@ -65,7 +74,9 @@ rapids-pip-retry wheel \
 sccache --show-adv-stats
 
 # repair wheels and write to the location that artifact-uploading code expects to find them
-python -m auditwheel repair -w "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}" dist/*
+# The wheel already contains libcucim next to the Python extension.
+# cucim preloads that copy so the extension and plugins share it.
+python -m auditwheel repair --exclude "libcucim.so.*" -w "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}" dist/*
 # shellcheck disable=SC2010
 ls -1 "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}" | grep -vqz 'none'
 
