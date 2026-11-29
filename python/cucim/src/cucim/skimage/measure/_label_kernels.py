@@ -191,6 +191,10 @@ def _kernel_init():
 # Parent slots shared within a launch need device-scope atomics. Relaxed
 # ordering suffices because each update publishes just one parent index.
 _PARENT_ATOMICS = """
+// The scoped built-ins were added in CUDA 12.8. Check the JIT compiler's
+// version because it may differ from the driver or runtime version.
+#if __CUDACC_VER_MAJOR__ > 12 || \
+    (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8)
 template <typename T>
 __device__ T load_parent(T* address) {
     return __nv_atomic_load_n(address, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
@@ -207,6 +211,36 @@ __device__ T link_root(T* address, T root, T target) {
                                   __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
     return root;
 }
+#else
+template <typename T>
+__device__ T link_root(T* address, T root, T target) {
+    if (sizeof(T) == sizeof(unsigned int)) {
+        return atomicCAS(reinterpret_cast<unsigned int*>(address),
+                         static_cast<unsigned int>(root),
+                         static_cast<unsigned int>(target));
+    }
+    return atomicCAS(reinterpret_cast<unsigned long long*>(address),
+                     static_cast<unsigned long long>(root),
+                     static_cast<unsigned long long>(target));
+}
+
+template <typename T>
+__device__ T load_parent(T* address) {
+    // CAS with equal compare and replacement values is an atomic read.
+    return link_root(address, T(0), T(0));
+}
+
+template <typename T>
+__device__ void store_parent(T* address, T parent) {
+    if (sizeof(T) == sizeof(unsigned int)) {
+        atomicExch(reinterpret_cast<unsigned int*>(address),
+                   static_cast<unsigned int>(parent));
+    } else {
+        atomicExch(reinterpret_cast<unsigned long long*>(address),
+                   static_cast<unsigned long long>(parent));
+    }
+}
+#endif
 """
 
 # Advance the larger index until the paths meet or it is still a root.
