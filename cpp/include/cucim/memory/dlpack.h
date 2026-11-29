@@ -1,13 +1,13 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2022, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#ifndef CUCIM_DLPACK_H
-#define CUCIM_DLPACK_H
+#pragma once
 
 #include "dlpack/dlpack.h"
-#include <fmt/format.h>
+#include <format>
+#include <stdexcept>
 
 namespace cucim::memory
 {
@@ -37,7 +37,7 @@ inline const char* to_numpy_dtype(const DLDataType& dtype) {
         case 64:
             return "<i8";
         }
-        throw std::logic_error(fmt::format("DLDataType(code: kDLInt, bits: {}) is not supported!", bits));
+        throw std::logic_error(std::format("DLDataType(code: kDLInt, bits: {}) is not supported!", bits));
     case kDLUInt:
         switch(bits) {
         case 8:
@@ -49,7 +49,7 @@ inline const char* to_numpy_dtype(const DLDataType& dtype) {
         case 64:
             return "<u8";
         }
-        throw std::logic_error(fmt::format("DLDataType(code: kDLUInt, bits: {}) is not supported!", bits));
+        throw std::logic_error(std::format("DLDataType(code: kDLUInt, bits: {}) is not supported!", bits));
     case kDLFloat:
         switch(bits) {
         case 16:
@@ -61,9 +61,9 @@ inline const char* to_numpy_dtype(const DLDataType& dtype) {
         }
         break;
     case kDLBfloat:
-        throw std::logic_error(fmt::format("DLDataType(code: kDLBfloat, bits: {}) is not supported!", bits));
+        throw std::logic_error(std::format("DLDataType(code: kDLBfloat, bits: {}) is not supported!", bits));
     }
-    throw std::logic_error(fmt::format("DLDataType(code: {}, bits: {}) is not supported!", code, bits));
+    throw std::logic_error(std::format("DLDataType(code: {}, bits: {}) is not supported!", code, bits));
 }
 
 class DLTContainer
@@ -140,5 +140,3 @@ private:
 };
 
 } // namespace cucim::memory
-
-#endif // CUCIM_DLPACK_H
