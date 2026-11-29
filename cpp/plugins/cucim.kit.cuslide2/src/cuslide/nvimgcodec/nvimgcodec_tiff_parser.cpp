@@ -23,6 +23,8 @@
 #include <cstddef>    // for size_t
 #include <cstdlib>    // for std::atexit, std::getenv, std::strtol
 #include <cstring>    // for strlen
+#include <format>
+#include <iterator>
 #include <thread>     // for std::thread::hardware_concurrency
 #include <type_traits>
 
@@ -33,8 +35,7 @@
 #include <sys/stat.h>    // for stat, S_ISDIR
 #endif
 
-#include <fmt/format.h>
-#include <fmt/ranges.h>  // For fmt::join
+#include <cucim/util/print.h>
 #include <stdexcept>
 #include <cstring>
 #include <algorithm>
@@ -71,32 +72,25 @@ namespace cuslide2::nvimgcodec
 // including older deployments where extension auto-discovery is incomplete.
 //
 
-// The range packaging pins, spelled out for diagnostics.  Not derived from the
-// constants below because the packed encoding cannot represent a two-digit
-// minor: see format_nvimgcodec_version().
-static constexpr const char* kSupportedNvimgcodecRange = ">=0.9.0,<0.10.0";
+// The range packaging pins, spelled out for diagnostics.
+static constexpr const char* kSupportedNvimgcodecRange = ">=0.10.0,<0.11.0";
 
 // Same range as packed semantic-version integers, so they can be compared
 // directly against nvimgcodecProperties_t::version.
-static constexpr uint32_t kMinNvimgcodecVersion = MAKE_SEMANTIC_VERSION(0, 9, 0);
-static constexpr uint32_t kFirstUnsupportedNvimgcodecVersion = MAKE_SEMANTIC_VERSION(0, 10, 0);
+static constexpr uint32_t kMinNvimgcodecVersion = NVIMGCODEC_MAKE_SEMANTIC_VERSION(0, 10, 0);
+static constexpr uint32_t kFirstUnsupportedNvimgcodecVersion = NVIMGCODEC_MAKE_SEMANTIC_VERSION(0, 11, 0);
 
 /**
  * @brief Render a packed nvImageCodec version for a diagnostic message.
  *
- * The 0.9 headers encode major * 1000 + minor * 100 + patch, so 0.10.0
- * and 1.0.0 both pack to 1000. Values at or above that boundary cannot be
- * decoded unambiguously with these headers. Report the raw value instead of
- * claiming an exact semantic version. The supported-range check still uses
- * the packed value and rejects these versions.
+ * 0.10 widened the packing to major * 10000 + minor * 100 + patch so that a
+ * two-digit minor no longer overflows into the major. Every released 0.x
+ * packs to the same value under both encodings, so a library older than 0.10
+ * reporting its version with the narrow encoding still decodes correctly here.
  */
 std::string format_nvimgcodec_version(uint32_t version)
 {
-    if (version >= kFirstUnsupportedNvimgcodecVersion)
-    {
-        return fmt::format("packed version {} (semantic version is ambiguous with the 0.9 headers)", version);
-    }
-    return fmt::format("{}.{}.{}", NVIMGCODEC_MAJOR_FROM_SEMVER(version), NVIMGCODEC_MINOR_FROM_SEMVER(version),
+    return std::format("{}.{}.{}", NVIMGCODEC_MAJOR_FROM_SEMVER(version), NVIMGCODEC_MINOR_FROM_SEMVER(version),
                        NVIMGCODEC_PATCH_FROM_SEMVER(version));
 }
 
@@ -132,7 +126,7 @@ static std::string check_nvimgcodec_runtime_version()
     const nvimgcodecStatus_t status = nvimgcodecGetProperties(&properties);
     if (status != NVIMGCODEC_STATUS_SUCCESS)
     {
-        return fmt::format("could not query the version of the loaded nvImageCodec library "
+        return std::format("could not query the version of the loaded nvImageCodec library "
                            "(nvimgcodecGetProperties status: {}), so it cannot be confirmed as supported. "
                            "cuCIM requires nvImageCodec {}.",
                            static_cast<int>(status), kSupportedNvimgcodecRange);
@@ -140,7 +134,7 @@ static std::string check_nvimgcodec_runtime_version()
 
     if (!is_supported_nvimgcodec_version(properties.version))
     {
-        return fmt::format("loaded nvImageCodec {}, which is outside the supported range {}. cuCIM was built "
+        return std::format("loaded nvImageCodec {}, which is outside the supported range {}. cuCIM was built "
                            "against {} and the API is not compatible across these versions. The library was "
                            "resolved at run time, so a different build may be earlier on the loader path; check "
                            "LD_LIBRARY_PATH and any libnvimgcodec.so symlinks.",
@@ -158,7 +152,7 @@ static std::string detect_nvimgcodec_extensions_path()
     if (env_path && env_path[0] != '\0')
     {
         #ifdef DEBUG
-        fmt::print("[nvimgcodec_ext] Using NVIMGCODEC_EXTENSIONS_PATH: {}\n", env_path);
+        cucim::print("[nvimgcodec_ext] Using NVIMGCODEC_EXTENSIONS_PATH: {}\n", env_path);
         #endif
         return std::string(env_path);
     }
@@ -171,7 +165,7 @@ static std::string detect_nvimgcodec_extensions_path()
     void* real_func = reinterpret_cast<void*>(&nvimgcodecGetProperties);
 #endif
     #ifdef DEBUG
-    fmt::print("[nvimgcodec_ext] nvimgcodecGetProperties address: {}\n", real_func);
+    cucim::print("[nvimgcodec_ext] nvimgcodecGetProperties address: {}\n", real_func);
     #endif
     if (real_func)
     {
@@ -180,7 +174,7 @@ static std::string detect_nvimgcodec_extensions_path()
         {
             std::string lib_path(dl_info.dli_fname);
             #ifdef DEBUG
-            fmt::print("[nvimgcodec_ext] dladdr -> lib_path: {}\n", lib_path);
+            cucim::print("[nvimgcodec_ext] dladdr -> lib_path: {}\n", lib_path);
             #endif
             auto last_slash = lib_path.rfind('/');
             if (last_slash != std::string::npos)
@@ -193,12 +187,12 @@ static std::string detect_nvimgcodec_extensions_path()
                 if (stat(candidate.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
                 {
                     #ifdef DEBUG
-                    fmt::print("[nvimgcodec_ext] Found extensions at: {}\n", candidate);
+                    cucim::print("[nvimgcodec_ext] Found extensions at: {}\n", candidate);
                     #endif
                     return candidate;
                 }
                 #ifdef DEBUG
-                fmt::print("[nvimgcodec_ext] Not found: {}\n", candidate);
+                cucim::print("[nvimgcodec_ext] Not found: {}\n", candidate);
                 #endif
 
                 // 3b. Probe <lib_dir>/../extensions/ (pip package layout)
@@ -206,26 +200,26 @@ static std::string detect_nvimgcodec_extensions_path()
                 if (stat(candidate.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
                 {
                     #ifdef DEBUG
-                    fmt::print("[nvimgcodec_ext] Found extensions at: {}\n", candidate);
+                    cucim::print("[nvimgcodec_ext] Found extensions at: {}\n", candidate);
                     #endif
                     return candidate;
                 }
                 #ifdef DEBUG
-                fmt::print("[nvimgcodec_ext] Not found: {}\n", candidate);
+                cucim::print("[nvimgcodec_ext] Not found: {}\n", candidate);
                 #endif
             }
         }
         else
         {
             #ifdef DEBUG
-            fmt::print("[nvimgcodec_ext] dladdr failed\n");
+            cucim::print("[nvimgcodec_ext] dladdr failed\n");
             #endif
         }
     }
 
     // 4. Not found — return empty, nvImageCodec will use its default search
     #ifdef DEBUG
-    fmt::print("[nvimgcodec_ext] WARNING: Could not detect extensions path\n");
+    cucim::print("[nvimgcodec_ext] WARNING: Could not detect extensions path\n");
     #endif
     return {};
 }
@@ -262,14 +256,14 @@ static int compute_max_decoder_threads()
         long val = std::strtol(env_val, &end, 10);
         if (end == env_val || *end != '\0')
         {
-            fmt::print(stderr,
+            cucim::print(stderr,
                 "[cuslide2] WARNING: CUCIM_MAX_DECODER_THREADS='{}' is not a "
                 "valid integer — ignoring and using heuristic\n", env_val);
         }
         else if (val > 0)
         {
             #ifdef DEBUG
-            fmt::print("[cuslide2] CUCIM_MAX_DECODER_THREADS={}\n", val);
+            cucim::print("[cuslide2] CUCIM_MAX_DECODER_THREADS={}\n", val);
             #endif
             return static_cast<int>(val);
         }
@@ -279,7 +273,7 @@ static int compute_max_decoder_threads()
         }
         else
         {
-            fmt::print(stderr,
+            cucim::print(stderr,
                 "[cuslide2] WARNING: CUCIM_MAX_DECODER_THREADS={} is negative "
                 "— ignoring and using heuristic\n", val);
         }
@@ -296,7 +290,7 @@ static int compute_max_decoder_threads()
         kHeuristicMaxThreads);
 
     #ifdef DEBUG
-    fmt::print("[nvimgcodec] max_decoder_threads heuristic: hw_threads={}, "
+    cucim::print("[nvimgcodec] max_decoder_threads heuristic: hw_threads={}, "
                "fair_share={}, cap={}\n",
                hw_threads, fair_share, kHeuristicMaxThreads);
     #endif
@@ -323,7 +317,7 @@ static std::string tiff_tag_value_to_string(const TiffTagValue& value)
         {
             // Byte arrays often contain binary data (JPEG tables, raw tag data, etc.)
             // where individual byte values aren't meaningful. Just show the size.
-            return fmt::format("[{} bytes]", v.size());
+            return std::format("[{} bytes]", v.size());
         }
         else if constexpr (std::is_same_v<T, std::vector<int16_t>> ||
                            std::is_same_v<T, std::vector<uint16_t>> ||
@@ -334,10 +328,18 @@ static std::string tiff_tag_value_to_string(const TiffTagValue& value)
                            std::is_same_v<T, std::vector<float>> ||
                            std::is_same_v<T, std::vector<double>>)
         {
-            // Print a small prefix of arrays using fmt::join for efficiency.
+            // Print a small prefix of arrays for efficiency.
             const size_t limit = 10;
             const auto n = std::min(v.size(), limit);
-            auto result = fmt::format("{}", fmt::join(v.begin(), v.begin() + n, ","));
+            std::string result;
+            for (size_t i = 0; i < n; ++i)
+            {
+                if (i > 0)
+                {
+                    result += ',';
+                }
+                std::format_to(std::back_inserter(result), "{}", v[i]);
+            }
             if (v.size() > limit)
                 result += ",...";
             return result;
@@ -345,7 +347,7 @@ static std::string tiff_tag_value_to_string(const TiffTagValue& value)
         else
         {
             // All remaining scalar types (int8_t, uint8_t, int16_t, ..., float, double)
-            return fmt::format("{}", v);
+            return std::format("{}", v);
         }
     }, value);
 }
@@ -422,7 +424,7 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
         {
             status_message_ = std::move(version_error);
             #ifdef DEBUG
-            fmt::print("⚠️  {}\n", status_message_);
+            cucim::print("⚠️  {}\n", status_message_);
             #endif // DEBUG
             return;
         }
@@ -449,7 +451,7 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
         #ifdef DEBUG
         if (!ext_path.empty())
         {
-            fmt::print("  nvImageCodec extensions path: {}\n", ext_path);
+            cucim::print("  nvImageCodec extensions path: {}\n", ext_path);
         }
         #endif
 
@@ -457,10 +459,10 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
 
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
-            status_message_ = fmt::format("Failed to create nvImageCodec instance for TIFF parsing (status: {})",
+            status_message_ = std::format("Failed to create nvImageCodec instance for TIFF parsing (status: {})",
                                          static_cast<int>(status));
             #ifdef DEBUG
-            fmt::print("⚠️  {}\n", status_message_);
+            cucim::print("⚠️  {}\n", status_message_);
             #endif // DEBUG
             return;
         }
@@ -497,14 +499,15 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
             {
                 nvimgcodecInstanceDestroy(instance_);
                 instance_ = nullptr;
-                status_message_ = fmt::format("Failed to create decoder for metadata extraction (status: {})",
+                status_message_ = std::format("Failed to create decoder for metadata extraction (status: {})",
                                              static_cast<int>(status));
                 #ifdef DEBUG
-                fmt::print("⚠️  {}\n", status_message_);
+                cucim::print("⚠️  {}\n", status_message_);
                 #endif // DEBUG
                 return;
             }
             status_message_ = "nvImageCodec TIFF parser initialized in CPU-only mode";
+            cpu_only_mode_ = true;
         }
 
         initialized_ = true;
@@ -513,7 +516,7 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
             status_message_ = "nvImageCodec TIFF parser initialized successfully (with metadata extraction support)";
         }
         #ifdef DEBUG
-        fmt::print("✅ {}\n", status_message_);
+        cucim::print("✅ {}\n", status_message_);
         #endif // DEBUG
 
         // The decoder and instance are intentionally not torn down at process exit.
@@ -529,12 +532,65 @@ NvImageCodecTiffParserManager::NvImageCodecTiffParserManager()
     }
     catch (const std::exception& e)
     {
-        status_message_ = fmt::format("nvImageCodec TIFF parser initialization exception: {}", e.what());
+        status_message_ = std::format("nvImageCodec TIFF parser initialization exception: {}", e.what());
         #ifdef DEBUG
-        fmt::print("❌ {}\n", status_message_);
+        cucim::print("❌ {}\n", status_message_);
         #endif // DEBUG
         initialized_ = false;
     }
+}
+
+nvimgcodecDecoder_t NvImageCodecTiffParserManager::get_decoder_for(const IfdInfo& ifd_info)
+{
+    const auto compression = ifd_info.tiff_tags.find("COMPRESSION");
+    const bool compression_known =
+        compression != ifd_info.tiff_tags.end() && std::holds_alternative<uint16_t>(compression->second);
+    const bool needs_gpu_decoder =
+        (ifd_info.codec == "jpeg2000") || (ifd_info.codec == "tiff" && !compression_known);
+    if (!needs_gpu_decoder || !initialized_ || cpu_only_mode_)
+    {
+        return decoder_;
+    }
+
+    std::lock_guard<std::mutex> lock(gpu_only_decoder_mutex_);
+    if (!gpu_only_decoder_created_)
+    {
+        gpu_only_decoder_created_ = true;
+
+        nvimgcodecBackend_t backends[3]{};
+        const nvimgcodecBackendKind_t kinds[3] = {NVIMGCODEC_BACKEND_KIND_GPU_ONLY,
+                                                  NVIMGCODEC_BACKEND_KIND_HYBRID_CPU_GPU,
+                                                  NVIMGCODEC_BACKEND_KIND_HW_GPU_ONLY};
+        for (int i = 0; i < 3; ++i)
+        {
+            backends[i].struct_type = NVIMGCODEC_STRUCTURE_TYPE_BACKEND;
+            backends[i].struct_size = sizeof(nvimgcodecBackend_t);
+            backends[i].struct_next = nullptr;
+            backends[i].kind = kinds[i];
+            backends[i].params.struct_type = NVIMGCODEC_STRUCTURE_TYPE_BACKEND_PARAMS;
+            backends[i].params.struct_size = sizeof(nvimgcodecBackendParams_t);
+            backends[i].params.struct_next = nullptr;
+            backends[i].params.load_hint = 1.0f;
+            backends[i].params.load_hint_policy = NVIMGCODEC_LOAD_HINT_POLICY_FIXED;
+        }
+
+        nvimgcodecExecutionParams_t exec_params{};
+        exec_params.struct_type = NVIMGCODEC_STRUCTURE_TYPE_EXECUTION_PARAMS;
+        exec_params.struct_size = sizeof(nvimgcodecExecutionParams_t);
+        exec_params.struct_next = nullptr;
+        exec_params.max_num_cpu_threads = compute_max_decoder_threads();
+        exec_params.device_id = NVIMGCODEC_DEVICE_CURRENT;
+        exec_params.num_backends = 3;
+        exec_params.backends = backends;
+
+        if (nvimgcodecDecoderCreate(instance_, &gpu_only_decoder_, &exec_params, nullptr) !=
+            NVIMGCODEC_STATUS_SUCCESS)
+        {
+            gpu_only_decoder_ = nullptr;
+        }
+    }
+    // If the decoder could not be created, use the default one.
+    return gpu_only_decoder_ ? gpu_only_decoder_ : decoder_;
 }
 
 void NvImageCodecTiffParserManager::shutdown()
@@ -545,7 +601,7 @@ void NvImageCodecTiffParserManager::shutdown()
     }
 
     #ifdef DEBUG
-    fmt::print("[nvimgcodec] Shutting down NvImageCodecTiffParserManager...\n");
+    cucim::print("[nvimgcodec] Shutting down NvImageCodecTiffParserManager...\n");
     #endif
 
     if (decoder_)
@@ -563,7 +619,7 @@ void NvImageCodecTiffParserManager::shutdown()
     initialized_ = false;
 
     #ifdef DEBUG
-    fmt::print("[nvimgcodec] Shutdown complete.\n");
+    cucim::print("[nvimgcodec] Shutdown complete.\n");
     #endif
 }
 
@@ -588,7 +644,7 @@ TiffFileParser::TiffFileParser(const std::string& file_path)
 
     if (!manager.is_available())
     {
-        throw std::runtime_error(fmt::format("nvImageCodec not available: {}",
+        throw std::runtime_error(std::format("nvImageCodec not available: {}",
                                             manager.get_status()));
     }
 
@@ -609,12 +665,12 @@ TiffFileParser::TiffFileParser(const std::string& file_path)
             nvimgcodecCodeStreamDestroy(main_code_stream_);
             main_code_stream_ = nullptr;
         }
-        throw std::runtime_error(fmt::format("Failed to create code stream from file: {} (status: {})",
+        throw std::runtime_error(std::format("Failed to create code stream from file: {} (status: {})",
                                             file_path, static_cast<int>(status)));
     }
 
     #ifdef DEBUG
-    fmt::print("✅ Opened TIFF file: {}\n", file_path);
+    cucim::print("✅ Opened TIFF file: {}\n", file_path);
     #endif // DEBUG
 
     // Step 2: Parse TIFF structure (metadata only)
@@ -631,7 +687,7 @@ TiffFileParser::TiffFileParser(const std::string& file_path)
 
     initialized_ = true;
     #ifdef DEBUG
-    fmt::print("✅ TIFF parser initialized with {} IFDs\n", ifd_infos_.size());
+    cucim::print("✅ TIFF parser initialized with {} IFDs\n", ifd_infos_.size());
     #endif // DEBUG
 }
 
@@ -670,20 +726,20 @@ bool TiffFileParser::parse_tiff_structure()
 
     if (status != NVIMGCODEC_STATUS_SUCCESS)
     {
-        parse_error_ = fmt::format("Failed to get code stream info (status: {})",
+        parse_error_ = std::format("Failed to get code stream info (status: {})",
                                    static_cast<int>(status));
         return false;
     }
 
     uint32_t num_ifds = stream_info.num_images;
     #ifdef DEBUG
-    fmt::print("  TIFF has {} IFDs (resolution levels)\n", num_ifds);
+    cucim::print("  TIFF has {} IFDs (resolution levels)\n", num_ifds);
     #endif // DEBUG
 
     if (stream_info.codec_name[0] != '\0')
     {
         #ifdef DEBUG
-        fmt::print("  Codec: {}\n", stream_info.codec_name);
+        cucim::print("  Codec: {}\n", stream_info.codec_name);
         #endif // DEBUG
     }
 
@@ -723,11 +779,11 @@ bool TiffFileParser::parse_tiff_structure()
                 first_substream_status = static_cast<int>(status);
             }
             #ifdef DEBUG
-            fmt::print("❌ Failed to get sub-code stream for IFD {} (status: {})\n",
+            cucim::print("❌ Failed to get sub-code stream for IFD {} (status: {})\n",
                       i, static_cast<int>(status));
             #endif // DEBUG
             #ifdef DEBUG
-            fmt::print("   This IFD will be SKIPPED and cannot be decoded.\n");
+            cucim::print("   This IFD will be SKIPPED and cannot be decoded.\n");
             #endif // DEBUG
             // Set sub_code_stream to nullptr explicitly to mark as invalid
             ifd_info.sub_code_stream = nullptr;
@@ -750,11 +806,11 @@ bool TiffFileParser::parse_tiff_structure()
                 first_image_info_status = static_cast<int>(status);
             }
             #ifdef DEBUG
-            fmt::print("❌ Failed to get image info for IFD {} (status: {})\n",
+            cucim::print("❌ Failed to get image info for IFD {} (status: {})\n",
                       i, static_cast<int>(status));
             #endif // DEBUG
             #ifdef DEBUG
-            fmt::print("   This IFD will be SKIPPED and cannot be decoded.\n");
+            cucim::print("   This IFD will be SKIPPED and cannot be decoded.\n");
             #endif // DEBUG
             // Clean up the sub_code_stream before continuing
             if (ifd_info.sub_code_stream)
@@ -813,7 +869,7 @@ bool TiffFileParser::parse_tiff_structure()
                         case 1:    // COMPRESSION_NONE
                             // Keep as "tiff" for uncompressed
                             #ifdef DEBUG
-                            fmt::print("  ℹ️  Detected uncompressed TIFF\n");
+                            cucim::print("  ℹ️  Detected uncompressed TIFF\n");
                             #endif // DEBUG
                             compression_inferred = true;
                             break;
@@ -821,14 +877,14 @@ bool TiffFileParser::parse_tiff_structure()
                             ifd_info.codec = "tiff";  // nvImageCodec handles as tiff
                             compression_inferred = true;
                             #ifdef DEBUG
-                            fmt::print("  ℹ️  Detected LZW compression (TIFF codec)\n");
+                            cucim::print("  ℹ️  Detected LZW compression (TIFF codec)\n");
                             #endif // DEBUG
                             break;
                         case 7:    // COMPRESSION_JPEG
                             ifd_info.codec = "jpeg";  // Use JPEG decoder!
                             compression_inferred = true;
                             #ifdef DEBUG
-                            fmt::print("  ℹ️  Detected JPEG compression → using JPEG codec\n");
+                            cucim::print("  ℹ️  Detected JPEG compression → using JPEG codec\n");
                             #endif // DEBUG
                             break;
                         case 8:    // COMPRESSION_DEFLATE (Adobe-style)
@@ -836,7 +892,7 @@ bool TiffFileParser::parse_tiff_structure()
                             ifd_info.codec = "tiff";
                             compression_inferred = true;
                             #ifdef DEBUG
-                            fmt::print("  ℹ️  Detected DEFLATE compression (TIFF codec)\n");
+                            cucim::print("  ℹ️  Detected DEFLATE compression (TIFF codec)\n");
                             #endif // DEBUG
                             break;
                         case 33003: // Aperio JPEG2000 YCbCr
@@ -845,12 +901,12 @@ bool TiffFileParser::parse_tiff_structure()
                             ifd_info.codec = "jpeg2000";
                             compression_inferred = true;
                             #ifdef DEBUG
-                            fmt::print("  ℹ️  Detected JPEG2000 compression\n");
+                            cucim::print("  ℹ️  Detected JPEG2000 compression\n");
                             #endif // DEBUG
                             break;
                         default:
                             #ifdef DEBUG
-                            fmt::print("  ⚠️  Unknown TIFF compression value: {}\n", compression_value);
+                            cucim::print("  ⚠️  Unknown TIFF compression value: {}\n", compression_value);
                             #endif // DEBUG
                             break;
                     }
@@ -858,7 +914,7 @@ bool TiffFileParser::parse_tiff_structure()
                 else
                 {
                     #ifdef DEBUG
-                    fmt::print("  ⚠️  COMPRESSION tag is not uint16_t (unexpected type)\n");
+                    cucim::print("  ⚠️  COMPRESSION tag is not uint16_t (unexpected type)\n");
                     #endif // DEBUG
                 }
             }
@@ -872,7 +928,7 @@ bool TiffFileParser::parse_tiff_structure()
                 {
                     ifd_info.codec = "jpeg2000";
                     #ifdef DEBUG
-                    fmt::print("  ℹ️  Inferred codec 'jpeg2000' from filename (JP2K pattern)\n");
+                    cucim::print("  ℹ️  Inferred codec 'jpeg2000' from filename (JP2K pattern)\n");
                     #endif // DEBUG
                     compression_inferred = true;
                 }
@@ -882,8 +938,8 @@ bool TiffFileParser::parse_tiff_structure()
             if (!compression_inferred && ifd_info.tiff_tags.empty())
             {
                 #ifdef DEBUG
-                fmt::print("  ⚠️  Warning: codec is 'tiff' but could not infer compression.\n");
-                fmt::print("     File: {}\n", file_path_);
+                cucim::print("  ⚠️  Warning: codec is 'tiff' but could not infer compression.\n");
+                cucim::print("     File: {}\n", file_path_);
                 #endif
             }
         }
@@ -895,23 +951,23 @@ bool TiffFileParser::parse_tiff_structure()
     if (ifd_infos_.size() == num_ifds)
     {
         #ifdef DEBUG
-        fmt::print("✅ TIFF parser initialized with {} IFDs (all successful)\n", ifd_infos_.size());
+        cucim::print("✅ TIFF parser initialized with {} IFDs (all successful)\n", ifd_infos_.size());
         #endif // DEBUG
     }
     else
     {
         #ifdef DEBUG
-        fmt::print("⚠️  TIFF parser initialized with {} IFDs ({} out of {} total)\n",
+        cucim::print("⚠️  TIFF parser initialized with {} IFDs ({} out of {} total)\n",
                   ifd_infos_.size(), ifd_infos_.size(), num_ifds);
         #endif // DEBUG
         #ifdef DEBUG
-        fmt::print("   {} IFDs were skipped due to parsing errors\n", num_ifds - ifd_infos_.size());
+        cucim::print("   {} IFDs were skipped due to parsing errors\n", num_ifds - ifd_infos_.size());
         #endif // DEBUG
     }
 
     if (ifd_infos_.empty())
     {
-        parse_error_ = fmt::format(
+        parse_error_ = std::format(
             "Failed to parse TIFF IFDs via nvImageCodec: num_images={}, "
             "substream_failures={} (first_status={}), image_info_failures={} (first_status={})",
             num_ifds,
@@ -930,17 +986,17 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
     auto& manager = NvImageCodecTiffParserManager::instance();
 
     #ifdef DEBUG
-    fmt::print("🔍 Extracting metadata for IFD[{}]...\n", ifd_info.index);
+    cucim::print("🔍 Extracting metadata for IFD[{}]...\n", ifd_info.index);
     #endif
 
     if (!manager.get_decoder() || !ifd_info.sub_code_stream)
     {
         #ifdef DEBUG
         if (!manager.get_decoder()) {
-            fmt::print("  ⚠️  Decoder not available\n");
+            cucim::print("  ⚠️  Decoder not available\n");
         }
         if (!ifd_info.sub_code_stream) {
-            fmt::print("  ⚠️  No sub-code stream for this IFD\n");
+            cucim::print("  ⚠️  No sub-code stream for this IFD\n");
         }
         #endif
         return;  // No decoder or stream available
@@ -958,7 +1014,7 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
     if (status != NVIMGCODEC_STATUS_SUCCESS)
     {
         #ifdef DEBUG
-        fmt::print("  ⚠️  Metadata query failed with status: {}\n", static_cast<int>(status));
+        cucim::print("  ⚠️  Metadata query failed with status: {}\n", static_cast<int>(status));
         #endif
         return;
     }
@@ -966,13 +1022,13 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
     if (metadata_count == 0)
     {
         #ifdef DEBUG
-        fmt::print("  ℹ️  No metadata entries found for this IFD\n");
+        cucim::print("  ℹ️  No metadata entries found for this IFD\n");
         #endif
         return;  // No metadata
     }
 
     #ifdef DEBUG
-    fmt::print("  ✅ Found {} metadata entries for IFD[{}]\n", metadata_count, ifd_info.index);
+    cucim::print("  ✅ Found {} metadata entries for IFD[{}]\n", metadata_count, ifd_info.index);
     #endif
 
     // Step 2: Allocate metadata structures AND blobs
@@ -1003,7 +1059,7 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
     if (status != NVIMGCODEC_STATUS_SUCCESS)
     {
         #ifdef DEBUG
-        fmt::print("  ⚠️  Failed to query metadata sizes (status: {})\n", static_cast<int>(status));
+        cucim::print("  ⚠️  Failed to query metadata sizes (status: {})\n", static_cast<int>(status));
         #endif
         return;
     }
@@ -1018,7 +1074,7 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
             metadata_blobs[i].data.resize(required_size);
             metadata_structs[i].buffer = metadata_blobs[i].data.data();  // Decode directly into final destination!
             #ifdef DEBUG
-            fmt::print("    📦 Allocated {} bytes for metadata[{}]\n", required_size, i);
+            cucim::print("    📦 Allocated {} bytes for metadata[{}]\n", required_size, i);
             #endif
         }
     }
@@ -1034,13 +1090,13 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
     if (status != NVIMGCODEC_STATUS_SUCCESS)
     {
         #ifdef DEBUG
-        fmt::print("  ⚠️  Failed to retrieve metadata content (status: {})\n", static_cast<int>(status));
+        cucim::print("  ⚠️  Failed to retrieve metadata content (status: {})\n", static_cast<int>(status));
         #endif
         return;
     }
 
     #ifdef DEBUG
-    fmt::print("  ✅ Successfully retrieved {} metadata entries with content\n", metadata_count);
+    cucim::print("  ✅ Successfully retrieved {} metadata entries with content\n", metadata_count);
     #endif
 
     // Step 4: Move blobs into metadata_blobs map (no copy - just move!)
@@ -1069,7 +1125,7 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
             case NVIMGCODEC_METADATA_KIND_MED_LEICA: kind_name = "MED_LEICA"; break;
             case NVIMGCODEC_METADATA_KIND_MED_TRESTLE: kind_name = "MED_TRESTLE"; break;
         }
-        fmt::print("    Metadata[{}]: kind={} ({}), format={}, size={}\n",
+        cucim::print("    Metadata[{}]: kind={} ({}), format={}, size={}\n",
                   j, kind, kind_name, format, buffer_size);
         #endif
 
@@ -1089,17 +1145,17 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
                 // Aperio metadata is typically in RAW format as text
                 ifd_info.image_description.assign(data_ptr, data_ptr + buffer_size);
                 #ifdef DEBUG
-                fmt::print("  ✅ Extracted Aperio ImageDescription ({} bytes)\n", buffer_size);
+                cucim::print("  ✅ Extracted Aperio ImageDescription ({} bytes)\n", buffer_size);
                 #endif
             }
             else if (kind == NVIMGCODEC_METADATA_KIND_MED_PHILIPS && ifd_info.image_description.empty())
             {
                 ifd_info.image_description.assign(data_ptr, data_ptr + buffer_size);
                 #ifdef DEBUG
-                fmt::print("  ✅ Extracted Philips ImageDescription XML ({} bytes)\n", buffer_size);
+                cucim::print("  ✅ Extracted Philips ImageDescription XML ({} bytes)\n", buffer_size);
                 if (buffer_size > 0) {
                     std::string preview(data_ptr, data_ptr + std::min(buffer_size, size_t(100)));
-                    fmt::print("     XML preview: {}...\n", preview);
+                    cucim::print("     XML preview: {}...\n", preview);
                 }
                 #endif
             }
@@ -1107,21 +1163,21 @@ void TiffFileParser::extract_ifd_metadata(IfdInfo& ifd_info)
             {
                 ifd_info.image_description.assign(data_ptr, data_ptr + buffer_size);
                 #ifdef DEBUG
-                fmt::print("  ✅ Extracted Ventana metadata ({} bytes)\n", buffer_size);
+                cucim::print("  ✅ Extracted Ventana metadata ({} bytes)\n", buffer_size);
                 #endif
             }
             else if (kind == NVIMGCODEC_METADATA_KIND_MED_LEICA && ifd_info.image_description.empty())
             {
                 ifd_info.image_description.assign(data_ptr, data_ptr + buffer_size);
                 #ifdef DEBUG
-                fmt::print("  ✅ Extracted Leica metadata ({} bytes)\n", buffer_size);
+                cucim::print("  ✅ Extracted Leica metadata ({} bytes)\n", buffer_size);
                 #endif
             }
             else if (kind == NVIMGCODEC_METADATA_KIND_MED_TRESTLE && ifd_info.image_description.empty())
             {
                 ifd_info.image_description.assign(data_ptr, data_ptr + buffer_size);
                 #ifdef DEBUG
-                fmt::print("  ✅ Extracted Trestle metadata ({} bytes)\n", buffer_size);
+                cucim::print("  ✅ Extracted Trestle metadata ({} bytes)\n", buffer_size);
                 #endif
             }
 
@@ -1136,7 +1192,7 @@ const IfdInfo& TiffFileParser::get_ifd(uint32_t index) const
 {
     if (index >= ifd_infos_.size())
     {
-        throw std::out_of_range(fmt::format("IFD index {} out of range (have {} IFDs)",
+        throw std::out_of_range(std::format("IFD index {} out of range (have {} IFDs)",
                                            index, ifd_infos_.size()));
     }
     return ifd_infos_[index];
@@ -1163,7 +1219,7 @@ void TiffFileParser::extract_tiff_tags(IfdInfo& ifd_info)
     if (!manager.get_decoder())
     {
         #ifdef DEBUG
-        fmt::print("  ⚠️  Cannot extract TIFF tags: decoder not available\n");
+        cucim::print("  ⚠️  Cannot extract TIFF tags: decoder not available\n");
         #endif // DEBUG
         return;
     }
@@ -1171,7 +1227,7 @@ void TiffFileParser::extract_tiff_tags(IfdInfo& ifd_info)
     if (!ifd_info.sub_code_stream)
     {
         #ifdef DEBUG
-        fmt::print("  ⚠️  Cannot extract TIFF tags: sub_code_stream is null\n");
+        cucim::print("  ⚠️  Cannot extract TIFF tags: sub_code_stream is null\n");
         #endif // DEBUG
         return;
     }
@@ -1326,10 +1382,12 @@ void TiffFileParser::extract_tiff_tags(IfdInfo& ifd_info)
     if (extracted_count == 0 && !tag_extraction_warned_)
     {
         tag_extraction_warned_ = true;
-        fmt::print(stderr,
+        cucim::print(stderr,
                    "[cuslide2] No TIFF tags returned by nvImageCodec for '{}'. "
                    "OME/vendor metadata and pixel spacing will be unavailable. "
-                   "Tag retrieval requires a working decoder (CUDA device).\n",
+                   "Tag retrieval requires a working decoder (CUDA device) and the nvTIFF "
+                   "library. Check for a 'Failed to load nvtiff library' message from nvImageCodec; "
+                   "pip installs need the nvidia-nvimgcodec-cu* extras 'nvtiff' and 'nvjpeg2k'.\n",
                    file_path_);
     }
 
@@ -1338,30 +1396,6 @@ void TiffFileParser::extract_tiff_tags(IfdInfo& ifd_info)
     if (desc_it != ifd_info.tiff_tags.end() && ifd_info.image_description.empty())
     {
         ifd_info.image_description = tiff_tag_value_to_string(desc_it->second);
-    }
-
-    // Check if COMPRESSION tag was successfully extracted
-    if (ifd_info.tiff_tags.find("COMPRESSION") != ifd_info.tiff_tags.end())
-    {
-        return;  // Have compression info, no need for heuristics
-    }
-
-    // Fallback: file extension heuristics when the file carries no COMPRESSION tag
-#ifdef DEBUG
-    fmt::print("  ℹ️  COMPRESSION tag not available, using file extension heuristics\n");
-#endif // DEBUG
-
-    std::string ext;
-    size_t dot_pos = file_path_.rfind('.');
-    if (dot_pos != std::string::npos)
-    {
-        ext = file_path_.substr(dot_pos);
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-    }
-
-    if (ext == ".svs" || ext == ".scn" || ext == ".ndpi" || ext == ".bif")
-    {
-        ifd_info.tiff_tags["COMPRESSION"] = static_cast<uint16_t>(7);  // TIFF_COMPRESSION_JPEG
     }
 }
 
@@ -1433,7 +1467,7 @@ std::string TiffFileParser::get_detected_format() const
     // Fallback: Generic TIFF with detected codec
     if (!ifd_infos_.empty() && !ifd_infos_[0].codec.empty())
     {
-        return fmt::format("Generic TIFF ({})", ifd_infos_[0].codec);
+        return std::format("Generic TIFF ({})", ifd_infos_[0].codec);
     }
 
     return "Generic TIFF";
