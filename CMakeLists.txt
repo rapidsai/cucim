@@ -5,7 +5,7 @@
 # cmake-format: on
 #
 
-cmake_minimum_required(VERSION 4.0 FATAL_ERROR)
+cmake_minimum_required(VERSION 4.3 FATAL_ERROR)
 
 ################################################################################
 # Prerequisite statements
@@ -18,9 +18,18 @@ file(STRINGS ${CMAKE_CURRENT_LIST_DIR}/VERSION VERSION)
 string(REGEX REPLACE "a.*$" "" VERSION ${VERSION})
 set(PROJECT_VERSION_BUILD dev)
 
+# Fetch rapids-cmake (used to obtain the RAPIDS-pinned CCCL version)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/rapids_config.cmake)
+
+# Build for all RAPIDS-supported GPU architectures unless CMAKE_CUDA_ARCHITECTURES
+# or the CUDAARCHS environment variable is set (e.g. CUDAARCHS=NATIVE for the
+# GPU(s) in the build machine only).
+include(rapids-cuda)
+rapids_cuda_init_architectures(libcucim)
+
 # Append local cmake module path
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cpp/cmake/modules")
-project(libcucim VERSION ${VERSION} DESCRIPTION "libcucim" LANGUAGES CXX)
+project(libcucim VERSION ${VERSION} DESCRIPTION "libcucim" LANGUAGES CXX CUDA)
 
 ################################################################################
 # Include utilities
@@ -53,14 +62,19 @@ if (NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
 endif ()
 
 find_package(CUDAToolkit REQUIRED)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED YES)
+set(CMAKE_CUDA_STANDARD ${CMAKE_CXX_STANDARD})
+set(CMAKE_CUDA_STANDARD_REQUIRED YES)
 
 # Include CUDA headers explicitly for VSCode intelli-sense
 include_directories(AFTER SYSTEM ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
-# Disable visibility to not expose unnecessary symbols
+# Disable visibility to not expose unnecessary symbols. For CUDA sources this
+# also keeps the CUB/libcu++ symbols they instantiate from being exported and
+# interposing with other CUB users loaded in the same process (e.g. CuPy).
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_CUDA_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN YES)
 
 # Set RPATH
@@ -100,7 +114,6 @@ find_package(Threads REQUIRED)
 ################################################################################
 # Define dependencies
 ################################################################################
-superbuild_depend(fmt)
 #superbuild_depend(boost)
 superbuild_depend(abseil)
 superbuild_depend(googletest)
@@ -113,6 +126,22 @@ superbuild_depend(libcuckoo)
 superbuild_depend(boost-header-only)
 superbuild_depend(nvtx3)
 superbuild_depend(taskflow)
+
+# Use the CCCL version pinned by rapids-cmake (as other RAPIDS projects do)
+# rather than the one bundled with the CUDA Toolkit, which for every supported
+# toolkit predates the cuda::mr types in <cucim/memory/device_resource.h>.
+#
+# The install export set is what makes rapids-cmake install CCCL, under
+# include/rapids and lib/rapids, so that installed consumers of that public
+# header find it next to cuCIM; cuCIM does not otherwise use rapids-cmake
+# export sets.
+include(rapids-cmake)
+include(rapids-cpm)
+rapids_cpm_init()
+include(${rapids-cmake-dir}/cpm/cccl.cmake)
+rapids_cpm_cccl(INSTALL_EXPORT_SET cucim-exports)
+set(CUCIM_CCCL_INSTALL_LIBDIR "${CMAKE_INSTALL_LIBDIR}/rapids")
+get_target_property(CUCIM_CCCL_INCLUDE_DIRS CCCL::libcudacxx INTERFACE_INCLUDE_DIRECTORIES)
 
 ################################################################################
 # Define some names
@@ -142,7 +171,6 @@ option(CUCIM_INSTALL_BENCHMARKS "Install the C++ benchmark executables" ON)
 
 set(INSTALL_TARGETS
         ${CUCIM_PACKAGE_NAME}
-        fmt-header-only
         )
 
 if(CUCIM_INSTALL_BENCHMARKS)
@@ -193,7 +221,6 @@ install(DIRECTORY
 
 # Copy 3rdparty headers
 install(DIRECTORY
-            ${deps-fmt_SOURCE_DIR}/include/
             ${deps-nvtx3_SOURCE_DIR}/c/include/
         DESTINATION
             ${CMAKE_INSTALL_INCLUDEDIR}/${CUCIM_PACKAGE_NAME}/3rdparty)
