@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
@@ -105,7 +105,7 @@ def main(args):
             True,
             True,
         ),
-        ("peak_signal_noise_ratio", dict(data_range=1.0), dict(), True, True),
+        ("peak_signal_noise_ratio", dict(), dict(data_range=[None, 1.0]), True, True),
         ("normalized_mutual_information", dict(bins=100), dict(), True, True),
         ("adapted_rand_error", dict(), dict(), False, True),
         (
