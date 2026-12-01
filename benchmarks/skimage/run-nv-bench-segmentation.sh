@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 # Use env var if set/non-empty, otherwise default to 10
@@ -30,4 +30,9 @@ for shape in "${param_shape[@]}"; do
             python cucim_segmentation_bench.py -f "$filt" -i "$shape" -d "$dt" -t "$MAX_DURATION"
         done
     done
+done
+
+# Watershed compares standard and compact modes on manageable grids.
+for shape in "256,256" "48,64,64"; do
+    python cucim_segmentation_bench.py -f watershed -i "$shape" -d float32 --dtype_label uint32 -t "$MAX_DURATION"
 done
