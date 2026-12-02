@@ -30,6 +30,27 @@ def _launch(name, total, args):
     _get_kernel(name)((blocks,), (_BLOCK_SIZE,), args)
 
 
+def _upload(*arrays):
+    """Copies small host arrays to the device in a single transfer."""
+    offsets, size = [], 0
+    for array in arrays:
+        size = -(-size // 8) * 8
+        offsets.append(size)
+        size += array.nbytes
+    buffer = np.empty(size, dtype=np.uint8)
+    for offset, array in zip(offsets, arrays):
+        buffer[offset : offset + array.nbytes] = array.reshape(-1).view(
+            np.uint8
+        )
+    device = cupy.asarray(buffer)
+    return [
+        device[offset : offset + array.nbytes]
+        .view(array.dtype)
+        .reshape(array.shape)
+        for offset, array in zip(offsets, arrays)
+    ]
+
+
 def _host_array(value, dtype):
     if isinstance(value, cupy.ndarray):
         value = value.get()
@@ -118,7 +139,7 @@ class _ImageBatch:
             + np.arange(len(a), dtype=np.uint64) * image_bytes
             for a in self.arrays
         ]
-        self.pointers = cupy.asarray(np.concatenate(pointers))
+        self.pointers = np.concatenate(pointers)
 
 
 def _jitter_params(count, brightness, contrast, saturation, hue, order):
@@ -169,21 +190,23 @@ def _jitter_params(count, brightness, contrast, saturation, hue, order):
     present = sequence >= 0
     if np.any(present[:, 1:] & ~present[:, :-1]):
         raise ValueError("`order` rows must not continue after a -1")
-    for op, (name, value) in enumerate(zip(_JITTER_NAMES, values)):
-        uses = (sequence == op).sum(axis=1)
-        if np.any(uses > 1):
-            raise ValueError(f"`order` repeats {name} within a row")
-        if value is None and np.any(uses):
+    rows = np.broadcast_to(np.arange(count)[:, np.newaxis], sequence.shape)
+    uses = np.bincount(
+        (rows[present] * 4 + sequence[present]), minlength=count * 4
+    ).reshape(count, 4)
+    if uses.max(initial=0) > 1:
+        raise ValueError("`order` repeats an operation within a row")
+    for op in np.flatnonzero(uses.any(axis=0)):
+        if values[op] is None:
+            name = _JITTER_NAMES[op]
             raise ValueError(f"`order` uses {name}, but `{name}` is None")
     return params, factors
 
 
-def _apply_prefix(batch, params, factors):
+def _apply_prefix(batch, pointers, params, params_gpu, factors_gpu):
     """Runs the operations up to contrast; returns them with contrast means."""
     pixels = batch.count * batch.area
     uses_contrast = bool(np.any(params[:, :4] == 1))
-    params_gpu = cupy.asarray(params)
-    factors_gpu = cupy.asarray(factors)
     prefix = cupy.empty((batch.count, batch.height, batch.width, 3), np.uint8)
     gray = (
         cupy.empty((batch.count, batch.height, batch.width), np.uint8)
@@ -194,7 +217,7 @@ def _apply_prefix(batch, params, factors):
         "photometric_prefix",
         pixels,
         (
-            batch.pointers,
+            pointers,
             np.int64(batch.pixel_stride),
             np.int64(batch.channel_stride),
             params_gpu,
@@ -208,10 +231,14 @@ def _apply_prefix(batch, params, factors):
     )
     means = _NULL
     if uses_contrast:
-        # Pillow: int(mean + 0.5) with the mean in double precision.
         sums = gray.sum(axis=(1, 2), dtype=cupy.uint64)
-        means = cupy.floor(sums / batch.area + 0.5).astype(cupy.float32)
-    return prefix, means, params_gpu, factors_gpu
+        means = cupy.empty(batch.count, cupy.float32)
+        _launch(
+            "photometric_contrast_means",
+            batch.count,
+            (sums, means, np.int64(batch.area), np.int32(batch.count)),
+        )
+    return prefix, means
 
 
 def batched_color_jitter(
@@ -285,8 +312,9 @@ def batched_color_jitter(
     params, factors = _jitter_params(
         batch.count, brightness, contrast, saturation, hue, order
     )
-    prefix, means, params_gpu, factors_gpu = _apply_prefix(
-        batch, params, factors
+    pointers, params_gpu, factors_gpu = _upload(batch.pointers, params, factors)
+    prefix, means = _apply_prefix(
+        batch, pointers, params, params_gpu, factors_gpu
     )
     out = cupy.empty((batch.count,) + batch.image_shape, dtype=cupy.uint8)
     pixels = batch.count * batch.area
@@ -454,10 +482,15 @@ def batched_photometric_augment(
             )
         params[blur_images, 7] = np.arange(len(blur_images))
 
-    prefix, means, params_gpu, factors_gpu = _apply_prefix(
-        batch, params, factors
+    host = [batch.pointers, params, factors, mean_std]
+    if len(blur_images):
+        weights = _gaussian_weights(sigmas[blur_images], blur_kernel_size)
+        host += [weights, blur_images]
+    device = _upload(*host)
+    pointers, params_gpu, factors_gpu, mean_std = device[:4]
+    prefix, means = _apply_prefix(
+        batch, pointers, params, params_gpu, factors_gpu
     )
-    mean_std = cupy.asarray(mean_std)
     final = cupy.empty((count, 3, batch.height, batch.width), cupy.float32)
     blur_count = len(blur_images)
     blur_shape = (blur_count, batch.height, batch.width, 3)
@@ -484,9 +517,7 @@ def batched_photometric_augment(
         ),
     )
     if blur_count:
-        weights = cupy.asarray(
-            _gaussian_weights(sigmas[blur_images], blur_kernel_size)
-        )
+        weights, blur_images = device[4:]
         rows = cupy.empty(blur_shape, cupy.float32)
         total = blur_count * batch.area * 3
         _launch(
@@ -508,7 +539,7 @@ def batched_photometric_augment(
             (
                 rows,
                 final,
-                cupy.asarray(blur_images),
+                blur_images,
                 params_gpu,
                 weights,
                 mean_std,

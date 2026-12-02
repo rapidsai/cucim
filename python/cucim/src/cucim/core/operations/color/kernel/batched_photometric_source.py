@@ -114,6 +114,15 @@ extern "C" __global__ void photometric_prefix(
     if (gray) gray[idx] = luminance(r, g, b);
 }
 
+// One thread per image: Pillow's contrast mean, int(sum / area + 0.5) in
+// double precision.
+extern "C" __global__ void photometric_contrast_means(
+        const unsigned long long *sums, float *means, long long area,
+        int count) {
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n < count) means[n] = (float)floor((double)sums[n] / area + 0.5);
+}
+
 // One thread per pixel. Applies contrast, the jitter operations after it and
 // grayscale. Images to blur go to blur_in; others are finished here, either
 // as uint8 in the caller's layout (final == NULL) or normalized NCHW float.
