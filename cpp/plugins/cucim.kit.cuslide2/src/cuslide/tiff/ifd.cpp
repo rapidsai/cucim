@@ -135,6 +135,8 @@ IFD::IFD(TIFF* tiff,
     bits_per_sample_ = ifd_info.bits_per_sample;
     parser_index_ = parser_idx;
     local_ifd_index_ = local_ifd_idx;
+    subifd_offsets_.assign(ifd_info.subifd_offsets.begin(), ifd_info.subifd_offsets.end());
+    subifd_count_ = static_cast<uint16_t>(subifd_offsets_.size());
 
     #ifdef DEBUG
     cucim::print("   Dimensions: {}x{}, {} channels, {} bits/sample\n",
