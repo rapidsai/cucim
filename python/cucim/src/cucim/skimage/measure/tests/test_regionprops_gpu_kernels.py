@@ -4,9 +4,11 @@
 
 import functools
 import inspect
+import itertools
 import math
 import warnings
 from copy import deepcopy
+from fractions import Fraction
 
 import cupy as cp
 import numpy as np
@@ -22,7 +24,6 @@ from cucim.skimage import data, measure
 from cucim.skimage._vendored import ndimage as ndi
 from cucim.skimage.measure._regionprops import PROPS
 from cucim.skimage.measure._regionprops_gpu import (
-    _find_close_labels,
     equivalent_diameter_area,
     ndim_2_only,
     need_intensity_image,
@@ -54,16 +55,27 @@ from cucim.skimage.measure._regionprops_gpu import (
 )
 from cucim.skimage.measure._regionprops_gpu_basic_kernels import (
     _fill_holes_by_label,
+    _regionprops_label_pass,
     basic_deps,
 )
 from cucim.skimage.measure._regionprops_gpu_convex import convex_deps
 from cucim.skimage.measure._regionprops_gpu_intensity_kernels import (
+    _regionprops_intensity,
+    get_exact_mean_std_kernel,
     intensity_deps,
 )
-from cucim.skimage.measure._regionprops_gpu_misc_kernels import misc_deps
+from cucim.skimage.measure._regionprops_gpu_misc_kernels import (
+    _get_boundary_kernel,
+    _get_euler_coefs,
+    _get_perimeter_coefs,
+    _get_perimeter_crofton_coefs,
+    misc_deps,
+)
 from cucim.skimage.measure._regionprops_gpu_moments_kernels import (
+    get_raw_moments_kernel,
     moment_deps,
 )
+from cucim.skimage.measure._regionprops_gpu_utils import _find_close_labels
 
 
 def get_labels_nd(
@@ -456,6 +468,43 @@ def test_intensity_std(
             )
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("image_dtype", [cp.uint8, cp.int16, cp.float32])
+@pytest.mark.parametrize("num_channels", [1, 3])
+@pytest.mark.parametrize("compute_std", [False, True])
+def test_intensity_stats_one_pass(ndim, image_dtype, num_channels, compute_std):
+    # the mean (or std), min and max computed in one pass match the separate
+    # functions
+    shape = (256, 512) if ndim == 2 else (15, 63, 37)
+    labels = get_labels_nd(shape)
+    intensity_image = get_intensity_image(
+        shape, dtype=image_dtype, num_channels=num_channels
+    )
+    props = _regionprops_intensity(
+        labels,
+        intensity_image,
+        compute_mean=not compute_std,
+        compute_std=compute_std,
+        compute_min=True,
+        compute_max=True,
+    )
+    if compute_std:
+        expected = regionprops_intensity_std(labels, intensity_image)
+    else:
+        expected = regionprops_intensity_mean(labels, intensity_image)
+    regionprops_intensity_min_max(
+        labels,
+        intensity_image,
+        compute_min=True,
+        compute_max=True,
+        props_dict=expected,
+    )
+    assert set(props) == set(expected)
+    for name, values in expected.items():
+        assert props[name].dtype == values.dtype
+        assert_allclose(props[name], values, rtol=1e-12)
+
+
 @pytest.mark.parametrize("image_dtype", [cp.float32, cp.float64])
 @pytest.mark.parametrize("sample_std", [False, True])
 def test_intensity_std_constant_regions(image_dtype, sample_std):
@@ -494,6 +543,98 @@ def test_intensity_std_nonfinite(image_dtype, sample_std):
     std = props["intensity_std"]
     assert cp.all(cp.isnan(std[:3]))
     assert std[3] == 0
+
+
+def _reference_mean_std(labels, values, num_labels, ddof):
+    """Mean and standard deviation of each label, with extended precision."""
+    means = np.empty((num_labels,) + values.shape[labels.ndim :])
+    stds = np.empty_like(means)
+    for lab in range(1, num_labels + 1):
+        v = values[labels == lab].astype(np.longdouble)
+        mean = v.mean(axis=0)
+        means[lab - 1] = mean
+        ssd = ((v - mean) ** 2).sum(axis=0)
+        stds[lab - 1] = np.sqrt(ssd / (len(v) - ddof))
+    return means, stds
+
+
+@pytest.mark.parametrize("sample_std", [False, True])
+@pytest.mark.parametrize("num_channels", [1, 3])
+@pytest.mark.parametrize(
+    "image_dtype, offset, sigma",
+    [
+        # large mean compared to the standard deviation; the one-pass
+        # sumsq - mean**2 * n formula loses 6 to 16 digits for these
+        (cp.float64, 1e8, 1.0),
+        (cp.float64, 1e5, 1e-3),
+        (cp.float32, 1e6, 3.0),
+        (cp.uint16, 65000, 0.3),
+        (cp.uint16, 30000, 5.0),
+        (cp.uint8, 250, 0.5),
+        (cp.int16, -32000, 2.0),
+        # wider integers use the second pass
+        (cp.int32, 2**30, 4.0),
+        (cp.uint32, 4 * 10**9, 4.0),
+        (cp.int64, 2**40, 4.0),
+    ],
+)
+def test_intensity_std_accuracy(
+    image_dtype, offset, sigma, num_channels, sample_std
+):
+    rng = np.random.default_rng(1234)
+    shape = (96, 128)
+    num_labels = 5
+    labels = np.zeros(shape, dtype=np.int32)
+    labels[:, :] = 1 + (np.arange(shape[1]) * num_labels // shape[1])
+    labels[:4] = 0
+    labels[10, 10] = num_labels  # a few pixels to vary the region sizes
+    vshape = shape + ((num_channels,) if num_channels > 1 else ())
+    values = offset + sigma * rng.standard_normal(vshape)
+    if cp.dtype(image_dtype).kind in "iu":
+        iinfo = np.iinfo(image_dtype)
+        values = np.clip(np.round(values), iinfo.min, iinfo.max)
+    values = values.astype(image_dtype)
+
+    props = regionprops_intensity_std(
+        cp.asarray(labels),
+        cp.asarray(values),
+        sample_std=sample_std,
+        max_label=num_labels,
+    )
+    ddof = 1 if sample_std else 0
+    means, stds = _reference_mean_std(labels, values, num_labels, ddof)
+    assert props["intensity_std"].dtype == cp.float64
+    assert_allclose(props["intensity_std"], stds, rtol=1e-11)
+    assert_allclose(props["intensity_mean"], means, rtol=1e-13)
+
+
+@pytest.mark.parametrize("sample_std", [False, True])
+def test_intensity_std_exact_kernel_large_sums(sample_std):
+    # The exact kernel computes n * sumsq - sum**2 in 128 bits. Compare it to
+    # Python integers for sums that need all 128 bits (up to 2**32 pixels of
+    # 16-bit values), including negative sums and a variance of exactly 0.
+    n = 2**32 - 1
+    cases = [  # (count, sum, sumsq)
+        (n, n * 65535, n * 65535**2),  # constant: variance 0
+        (n, n * 65535 - 2**20, n * 65535**2 - 2**30 + 7),
+        (n, -n * 32768, n * 32768**2),  # negative constant
+        (2**31, 2**31 * 40000 + 12345, 2**31 * 40000**2 + 2**40),
+        (3, -5, 19),  # values -3, 1, -3
+        (2, 1, 1),  # values 0, 1
+    ]
+    counts = cp.asarray([c[0] for c in cases], dtype=cp.uint32)
+    sums = cp.asarray([c[1] for c in cases], dtype=cp.int64)
+    sumsqs = cp.asarray([c[2] for c in cases], dtype=cp.uint64)
+    means = cp.empty(len(cases))
+    stds = cp.empty(len(cases))
+    get_exact_mean_std_kernel(sample_std)(counts, sums, sumsqs, means, stds)
+
+    for i, (n_, s_, q_) in enumerate(cases):
+        ssd = Fraction(n_ * q_ - s_ * s_, n_)
+        var = ssd / (n_ - 1 if sample_std else n_)
+        assert var >= 0
+        assert_allclose(float(stds[i]), math.sqrt(var), rtol=1e-14, atol=0)
+        assert_allclose(float(means[i]), s_ / n_, rtol=1e-15)
 
 
 @pytest.mark.parametrize("precompute_max", [False, True])
@@ -596,6 +737,123 @@ def test_centroid(via_moments, local, ndim):
         assert_allclose(centroid[:, 2], expected[name + "-2"])
 
 
+@pytest.mark.parametrize(
+    "label_dtype", [cp.uint8, cp.int16, cp.uint16, cp.int32, cp.uint64]
+)
+@pytest.mark.parametrize("pixels_per_thread", [1, 3, 16])
+@pytest.mark.parametrize("pattern", ["single", "stripes", "random", "blocks"])
+def test_label_run_warp_aggregation(label_dtype, pixels_per_thread, pattern):
+    # The last runs of neighboring lanes with the same label are combined
+    # with warp shuffles before the atomics. Check the counts, bounding boxes,
+    # coordinate sums and intensity statistics against NumPy for groups of
+    # lanes of various lengths, a partial last warp, and all label dtypes.
+    shape = (37, 1001)  # 37037 pixels: not a multiple of 32 * pixels_per_thread
+    rng = np.random.default_rng(0)
+    if pattern == "single":
+        labels = np.ones(shape, dtype=np.int64)
+    elif pattern == "stripes":
+        # runs of 1 to 100 pixels with labels cycling through 1..5, so that
+        # groups of equal labels have different lengths
+        lengths = rng.integers(1, 100, size=2000)
+        values = np.arange(lengths.size) % 5 + 1
+        labels = np.repeat(values, lengths)[: math.prod(shape)].reshape(shape)
+    elif pattern == "blocks":
+        # a large region with background blocks of 16 to 48 pixels, so that
+        # whole lanes have no labeled pixel, and a second region
+        cols = np.arange(shape[1])
+        labels = np.broadcast_to((cols // 16) % 3 != 1, shape).astype(int)
+        labels[:5, :500] *= 2
+    else:
+        labels = rng.integers(0, 4, size=shape)
+    labels_gpu = cp.asarray(labels.astype(label_dtype))
+    # positive intensities in odd and negative ones in even labels, so that
+    # neither 0 nor any other wrong identity of min/max would go unnoticed
+    image = rng.uniform(1, 10, size=shape).astype(np.float32)
+    image[labels % 2 == 0] *= -1
+    image_gpu = cp.asarray(image)
+    max_label = int(labels.max())
+
+    props = _regionprops_label_pass(
+        labels_gpu,
+        max_label,
+        compute_num_pixels=True,
+        compute_bbox=True,
+        compute_coordinate_sums=True,
+        pixels_per_thread=pixels_per_thread,
+    )
+    _regionprops_intensity(
+        labels_gpu,
+        image_gpu,
+        max_label,
+        compute_mean=True,
+        compute_min=True,
+        compute_max=True,
+        pixels_per_thread=pixels_per_thread,
+        props_dict=props,
+    )
+    rr, cc = np.indices(shape)
+    for lab in range(1, max_label + 1):
+        mask = labels == lab
+        assert int(props["num_pixels"][lab - 1]) == mask.sum()
+        expected_bbox = [
+            rr[mask].min(),
+            cc[mask].min(),
+            rr[mask].max() + 1,
+            cc[mask].max() + 1,
+        ]
+        assert_array_equal(props["bbox"][lab - 1], expected_bbox)
+        assert_array_equal(
+            props["coordinate_sums"][lab - 1], [rr[mask].sum(), cc[mask].sum()]
+        )
+        assert float(props["intensity_min"][lab - 1]) == image[mask].min()
+        assert float(props["intensity_max"][lab - 1]) == image[mask].max()
+        assert_allclose(
+            props["intensity_mean"][lab - 1], image[mask].mean(), rtol=1e-5
+        )
+
+
+@pytest.mark.parametrize("label_dtype", [cp.uint16, cp.int32, cp.int64])
+@pytest.mark.parametrize("image_dtype", [cp.float32, cp.float64])
+def test_label_run_unaligned_inputs(label_dtype, image_dtype):
+    # 4 and 8-byte labels and images are read with 16-byte loads when they
+    # are 16-byte aligned; views starting one (odd-length) row in are not,
+    # and must give the same results as aligned copies
+    shape = (65, 999)
+    labels = cp.asarray(
+        get_labels_nd(shape, blob_size_fraction=0.1), dtype=label_dtype
+    )
+    image = get_intensity_image(shape, dtype=image_dtype)
+    labels_view, image_view = labels[1:], image[1:]
+    assert labels_view.flags.c_contiguous and image_view.flags.c_contiguous
+    assert labels_view.data.ptr % 16 != 0 or image_view.data.ptr % 16 != 0
+    labels_copy, image_copy = labels_view.copy(), image_view.copy()
+    max_label = int(labels.max())
+    results = []
+    for lab, img in [(labels_view, image_view), (labels_copy, image_copy)]:
+        props = _regionprops_label_pass(
+            lab,
+            max_label,
+            compute_num_pixels=True,
+            compute_bbox=True,
+            compute_coordinate_sums=True,
+        )
+        _regionprops_intensity(
+            lab,
+            img,
+            max_label,
+            compute_std=True,
+            compute_min=True,
+            compute_max=True,
+            props_dict=props,
+        )
+        regionprops_moments(
+            lab, img, max_label=max_label, order=2, props_dict=props
+        )
+        results.append(props)
+    for name, values in results[1].items():
+        assert_allclose(results[0][name], values, rtol=1e-12)
+
+
 @pytest.mark.parametrize("ndim", [2, 3])
 def test_centroid_reuses_num_pixels(ndim):
     shape = (256, 128) if ndim == 2 else (40, 32, 24)
@@ -608,6 +866,43 @@ def test_centroid_reuses_num_pixels(ndim):
         labels, max_label=max_label, props_dict=props
     )
     assert_allclose(centroid, expected)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("order", [1, 2, 3])
+@pytest.mark.parametrize("spacing", [None, (0.8, 0.5, 1.3)])
+def test_raw_moments_accumulator_types(ndim, order, spacing):
+    # the unweighted moments are summed per run in a 32-bit or 64-bit integer
+    # type depending on the image size, or in double for huge images; all
+    # must give the same result
+    shape = (256, 512) if ndim == 2 else (15, 63, 37)
+    if spacing is not None:
+        spacing = spacing[:ndim]
+    labels = get_labels_nd(shape)
+    max_label = int(labels.max())
+    bbox, _ = regionprops_bbox_coords(labels, max_label=max_label)
+    results = []
+    for accum_c_type in ["unsigned int", "unsigned long long", "double"]:
+        kernel = get_raw_moments_kernel(
+            ndim,
+            order,
+            spacing=spacing,
+            pixels_per_thread=16,
+            accum_c_type=accum_c_type,
+        )
+        moments = cp.zeros((max_label,) + (order + 1,) * ndim, cp.float64)
+        args = (labels, labels.size, bbox)
+        if spacing is not None:
+            args += (cp.asarray(spacing, dtype=cp.float64),)
+        kernel(*args, moments, size=math.ceil(labels.size / 16))
+        results.append(moments)
+    if spacing is None:
+        # integer sums of integers are exact
+        assert_array_equal(results[0], results[1])
+    # (with spacing, the scaled per-run sums are added by floating-point
+    # atomics in a nondeterministic order)
+    assert_allclose(results[0], results[1], rtol=1e-14)
+    assert_allclose(results[0], results[2], rtol=1e-14)
 
 
 @pytest.mark.parametrize("spacing", [None, (0.8, 0.5), (0.2, 1.3)])
@@ -1220,6 +1515,85 @@ def test_perimeter_crofton(shape, robust, volume_fraction, blob_size_fraction):
     allclose(values, expected["perimeter_crofton"])
 
 
+@pytest.mark.parametrize("granularity", [1, 2, 3, 5])
+@pytest.mark.parametrize("label_dtype", [cp.uint8, cp.int32])
+def test_boundary_properties_touching_labels(granularity, label_dtype):
+    # every region is measured as in isolation, also when regions touch
+    rng = np.random.default_rng(granularity)
+    g = granularity
+    small = rng.integers(0, 7, size=(61 // g + 1, 87 // g + 1))
+    labels = np.kron(small, np.ones((g, g), dtype=int))[:61, :87]
+    labels_gpu = cp.asarray(labels.astype(label_dtype))
+    max_label = int(labels.max())
+    masks = [labels == lab for lab in range(1, max_label + 1)]
+    for neighborhood in [4, 8]:
+        values = regionprops_perimeter(
+            labels_gpu, neighborhood, max_label=max_label
+        )
+        expected = [measure_cpu.perimeter(m, neighborhood) for m in masks]
+        assert_allclose(values, expected, rtol=1e-12, atol=1e-12)
+    for directions in [2, 4]:
+        values = regionprops_perimeter_crofton(
+            labels_gpu, directions, max_label=max_label
+        )
+        expected = [measure_cpu.perimeter_crofton(m, directions) for m in masks]
+        assert_allclose(values, expected, rtol=1e-12, atol=1e-12)
+    for connectivity in [1, 2]:
+        values = regionprops_euler(
+            labels_gpu, connectivity, max_label=max_label
+        )
+        expected = [measure_cpu.euler_number(m, connectivity) for m in masks]
+        assert_array_equal(values, expected)
+
+    small = rng.integers(0, 5, size=(9, 8, 10))
+    labels = np.kron(small, np.ones((g, g, g), dtype=int))[:17, :13, :19]
+    labels_gpu = cp.asarray(labels.astype(label_dtype))
+    max_label = int(labels.max())
+    for connectivity in [1, 3]:
+        values = regionprops_euler(
+            labels_gpu, connectivity, max_label=max_label
+        )
+        expected = [
+            measure_cpu.euler_number(labels == lab, connectivity)
+            for lab in range(1, max_label + 1)
+        ]
+        assert_array_equal(values, expected)
+
+
+@pytest.mark.parametrize("int32_coords", [True, False])
+@pytest.mark.parametrize(
+    "kind, ndim", [("perimeter", 2), ("crofton", 2), ("euler", 2), ("euler", 3)]
+)
+def test_boundary_kernel_coordinate_types(kind, ndim, int32_coords):
+    # images of fewer than 2**31 pixels use 32-bit coordinates, larger ones
+    # 64-bit coordinates; both must give scikit-image's values
+    rng = np.random.default_rng(ndim)
+    shape = (61, 87) if ndim == 2 else (17, 13, 19)
+    small = rng.integers(0, 5, size=tuple(s // 2 + 1 for s in shape))
+    labels = np.kron(small, np.ones((2,) * ndim, dtype=int))
+    labels = labels[tuple(slice(0, s) for s in shape)]
+    max_label = int(labels.max())
+    masks = [labels == lab for lab in range(1, max_label + 1)]
+    if kind == "perimeter":
+        coefs, option = _get_perimeter_coefs(), 4
+        expected = [measure_cpu.perimeter(m, 4) for m in masks]
+    elif kind == "crofton":
+        coefs, option = _get_perimeter_crofton_coefs(4), False
+        expected = [measure_cpu.perimeter_crofton(m, 4) for m in masks]
+    else:
+        coefs, option = _get_euler_coefs(ndim, 1), False
+        expected = [measure_cpu.euler_number(m, 1) for m in masks]
+    labels = cp.asarray(labels, dtype=cp.int32)
+    kernel = _get_boundary_kernel(kind, ndim, option, 10, int32_coords)
+    # (the Euler coefficients are summed into int64)
+    out_dtype = cp.int64 if kind == "euler" else coefs.dtype
+    out = cp.zeros((max_label,), dtype=out_dtype)
+    kernel(labels, labels.size, coefs, out, size=math.ceil(labels.size / 10))
+    if kind == "euler" and ndim == 3:
+        out = (out * 0.125).astype(cp.int64)
+    assert_allclose(out, expected, rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.parametrize(
     "shape, connectivity",
     [
@@ -1669,6 +2043,27 @@ def test_fill_holes_by_label_tiling_is_exact():
     assert list(labels_inexact) == [1]
 
 
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize("spacing", [None, (1.5, 0.5, 0.75)])
+def test_regionprops_dict_centroid_paths(ndim, spacing):
+    # The centroids come from coordinate sums when no other property needs
+    # the raw moments, and from the moments otherwise. Both must agree.
+    shape = (256, 512) if ndim == 2 else (48, 64, 64)
+    if spacing is not None:
+        spacing = spacing[:ndim]
+    labels = get_labels_nd(shape)
+    labels[labels == 3] = 0  # an absent label gives NaN centroids
+    props = ["centroid", "centroid_local"]
+    from_sums = regionprops_dict(labels, properties=props, spacing=spacing)
+    from_moments = regionprops_dict(
+        labels, properties=props + ["moments_central"], spacing=spacing
+    )
+    for prop in props:
+        assert from_sums[prop].dtype == from_moments[prop].dtype
+        assert_allclose(from_sums[prop], from_moments[prop], rtol=1e-12)
+        assert cp.all(cp.isnan(from_sums[prop][2]))
+
+
 @pytest.mark.parametrize("spacing", [None, (2, 3)])
 def test_regionprops_dict_area_filled_spacing(spacing):
     labels = cp.zeros((20, 30), dtype=cp.uint8)
@@ -2009,3 +2404,296 @@ def test_filled_erosion_kernel_reused_across_label_counts(monkeypatch):
         if previous is not None:
             assert minimum_kernels == previous
         previous = minimum_kernels.copy()
+
+
+def _power_sum(n, e):
+    return sum(i**e for i in range(n))
+
+
+@pytest.mark.parametrize(
+    "shape", [(512, 512), (1024, 700), (2048, 64), (40, 300, 300)]
+)
+@pytest.mark.parametrize("order", [2, 3])
+def test_raw_moments_large_region_exact(shape, order):
+    """One region filling the image, with the default launch parameters: the
+    per-run moments are combined over up to 32 lanes before the flush, so
+    their type must hold a warp's sum, not only a lane's (a 512 x 512 region
+    gave M[0, 3] = 2164697071616 instead of 8761766838272 when only one
+    lane's sum was bounded)."""
+    import inspect
+
+    from cucim.skimage.measure._regionprops_gpu import regionprops_dict
+    from cucim.skimage.measure._regionprops_gpu_moments_kernels import (
+        _get_moments_accum_c_type,
+        regionprops_moments,
+    )
+
+    ppt = (
+        inspect.signature(regionprops_moments)
+        .parameters["pixels_per_thread"]
+        .default
+    )
+    if order == 3 and shape[:2] == (512, 512):
+        # this case crosses the 32-bit limit between one lane and a warp
+        assert _get_moments_accum_c_type(shape, order, ppt) == "unsigned int"
+        assert (
+            _get_moments_accum_c_type(shape, order, ppt, lanes=32)
+            == "unsigned long long"
+        )
+    labels = cp.ones(shape, dtype=cp.int32)
+    out = regionprops_dict(labels, properties=["moments"], moment_order=order)
+    moments = cp.asnumpy(out["moments"][0])
+    for exponents in itertools.product(range(order + 1), repeat=len(shape)):
+        if sum(exponents) > order:
+            continue
+        expected = 1
+        for n, e in zip(shape, exponents):
+            expected *= _power_sum(n, e)
+        # all values are below 2**53, so float64 holds them exactly
+        assert moments[exponents] == expected, exponents
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+@pytest.mark.parametrize(
+    "centroid_props",
+    [["centroid"], ["centroid_local"], ["centroid", "centroid_local"]],
+)
+@pytest.mark.parametrize(
+    "weighted_props",
+    [
+        ["centroid_weighted"],
+        ["centroid_weighted_local"],
+        ["moments_weighted"],
+        ["moments_weighted_central", "intensity_mean"],
+    ],
+)
+def test_regionprops_dict_centroids_with_weighted_props(
+    ndim, centroid_props, weighted_props
+):
+    """Unweighted centroids (from coordinate sums) together with weighted
+    properties that do not need the unweighted moments (this raised
+    KeyError: 'moments')."""
+    shape = (40, 50) if ndim == 2 else (12, 14, 16)
+    labels = get_labels_nd(shape)
+    rng = np.random.default_rng(0)
+    intensity = cp.asarray(rng.random(shape))
+    props = centroid_props + weighted_props
+    # (scikit-image's moments are of order 3)
+    actual = regionprops_dict(
+        labels, intensity, properties=props, moment_order=3
+    )
+    expected = measure_cpu.regionprops_table(
+        cp.asnumpy(labels), cp.asnumpy(intensity), properties=props
+    )
+    for prop in props:
+        value = actual[prop]
+        if isinstance(value, cp.ndarray) and value.ndim > 1:
+            value = value.reshape(value.shape[0], -1)
+            keys = sorted(
+                (k for k in expected if k.startswith(prop + "-")),
+                key=lambda k: tuple(int(i) for i in k.split("-")[1:]),
+            )
+            ref = np.stack([expected[k] for k in keys], axis=-1)
+            if prop.startswith("moments"):
+                # the batch path computes the entries of total order <= 3
+                low = [
+                    sum(e) <= 3
+                    for e in itertools.product(range(4), repeat=ndim)
+                ]
+                value, ref = value[:, low], ref[:, low]
+        else:
+            ref = expected[prop]
+        tol = 1e-6 if value.dtype == cp.float32 else 1e-9
+        assert_allclose(value, ref, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_euler_sums_beyond_int32(ndim):
+    """The Euler coefficients of a region are summed in 64 bits. (In 3D the
+    unscaled coefficients add up to 8 times the Euler number, which
+    overflowed int32 for a 1292**3 volume of isolated voxels.) Large
+    coefficients make a small image of isolated pixels cross 2**31 while
+    the sums of one run, and of a warp's last runs, stay small."""
+    from cucim.skimage.measure._regionprops_gpu_misc_kernels import (
+        _boundary_sums,
+    )
+
+    shape = (2000, 2000) if ndim == 2 else (160, 160, 160)
+    labels = cp.zeros(shape, dtype=cp.uint8)
+    labels[(slice(None, None, 2),) * ndim] = 1
+    n_pixels = int(labels.sum())
+    c = 1 << 12
+    coefs = cp.full((2 ** (2**ndim),), c, dtype=cp.int32)
+    coefs[-1] = 0  # a window full of the region contributes 0
+    out = _boundary_sums("euler", labels, coefs, False, 1, 10)
+    # an isolated pixel is the first region pixel of all 2**ndim windows
+    # that contain it, each of which contains only this pixel of the region
+    expected = n_pixels * 2**ndim * c
+    assert expected > 2**31
+    assert out.dtype == cp.int64
+    assert int(out[0]) == expected
+
+
+def test_euler_number_many_isolated_voxels():
+    # a smaller version of the reported case (646**3 isolated voxels): the
+    # Euler number of n isolated voxels is n
+    labels = cp.zeros((100, 100, 100), dtype=cp.uint8)
+    labels[::2, ::2, ::2] = 1
+    out = regionprops_dict(labels, properties=["euler_number"])
+    assert int(out["euler_number"][0]) == 50**3
+
+
+def test_regionprops_bbox_coords_positional_props_dict():
+    """props_dict keeps its positional slot (compute_num_pixels, added
+    later, is keyword-only)."""
+    labels = get_labels_nd((32, 40))
+    max_label = int(labels.max())
+    props = {}
+    bbox, slices = regionprops_bbox_coords(labels, max_label, True, 16, props)
+    assert props["bbox"] is bbox
+    assert props["slice"] == slices
+    assert "num_pixels" not in props
+    props = {}
+    regionprops_bbox_coords(
+        labels, max_label, True, 16, props, compute_num_pixels=True
+    )
+    expected = cp.bincount(labels.ravel(), minlength=max_label + 1)[1:]
+    assert_array_equal(props["num_pixels"], expected)
+    with pytest.raises(TypeError):
+        regionprops_bbox_coords(labels, max_label, True, 16, True, props)
+
+
+def _exact_mean_std(values, ddof):
+    """Mean and standard deviation of integers or floats, computed with
+    Python fractions (exact up to the final square root)."""
+    from fractions import Fraction
+
+    v = [
+        Fraction(int(x))
+        if isinstance(x, (int, np.integer))
+        else Fraction(float(x))
+        for x in values
+    ]
+    n = len(v)
+    mean = sum(v) / n
+    var = sum((x - mean) ** 2 for x in v) / (n - ddof)
+    # square root with 40 digits, beyond the float range if needed
+    import decimal
+
+    ctx = decimal.Context(prec=40, Emax=10**6, Emin=-(10**6))
+    std = ctx.sqrt(ctx.divide(decimal.Decimal(var.numerator), var.denominator))
+    return float(mean), float(std)
+
+
+@pytest.mark.parametrize("sample_std", [False, True])
+@pytest.mark.parametrize(
+    "dtype, values",
+    [
+        # the first-pass sum of 64-bit values wrapped in 64 bits
+        (np.uint64, [2**63, 2**63 + 4096]),
+        (np.int64, [2**62, 2**62 + 4096]),
+        (np.uint64, [2**64 - 2, 2**64 - 1, 2**64 - 1]),
+        (np.int64, [-(2**63), -(2**63) + 1, -(2**63) + 3]),
+        (np.uint64, [2**63 + 1, 2**63 + 2, 2**63 + 3, 2**63 + 5] * 25),
+        (np.int64, [2**62 - 7, 2**62 + 7] * 50),
+        (np.uint32, [2**32 - 1, 2**32 - 2, 2**32 - 5]),
+        (np.int32, [-(2**31), -(2**31) + 2]),
+    ],
+)
+def test_intensity_std_wide_integers(dtype, values, sample_std):
+    """Wide integers: deviations from an integer anchor are exact, so small
+    differences of huge values keep their digits."""
+    image = cp.asarray(np.array([values], dtype=dtype))
+    labels = cp.ones(image.shape, dtype=cp.uint8)
+    props = regionprops_intensity_std(labels, image, sample_std=sample_std)
+    mean, std = _exact_mean_std(values, int(sample_std))
+    assert_allclose(props["intensity_std"], [std], rtol=1e-12)
+    assert_allclose(props["intensity_mean"], [mean], rtol=1e-15)
+
+
+@pytest.mark.parametrize("sample_std", [False, True])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1e308, 1e308],  # the first-pass sum overflows
+        [1.2e308, -1.2e308],  # (sample std 1.7e308, still finite)
+        [1e155, -1e155],  # the squared deviations overflow
+        [1e200, 3e200, 2e200],
+        [-1e300, -1e300, 1e300],
+        [1e-300, 3e-300],  # the squared deviations underflow
+        [5e-324, 1e-323, 2e-323],  # subnormal
+        [1e12 - 1, 1e12 + 1],
+    ],
+)
+def test_intensity_std_extreme_floats(values, sample_std):
+    """Finite float64 regions near the limits of the range: scaled by a power
+    of two in the second pass (the results are checked against exact
+    rational arithmetic, independently of numpy's unscaled reduction)."""
+    image = cp.asarray(np.array([values], dtype=np.float64))
+    labels = cp.ones(image.shape, dtype=cp.uint8)
+    props = regionprops_intensity_std(labels, image, sample_std=sample_std)
+    mean, std = _exact_mean_std(values, int(sample_std))
+    assert cp.isfinite(props["intensity_std"]).all()
+    assert_allclose(props["intensity_std"], [std], rtol=1e-12)
+    assert_allclose(props["intensity_mean"], [mean], rtol=1e-12)
+
+
+def test_intensity_std_extreme_floats_many_labels():
+    """Scaled and unscaled regions in one image keep their own scales."""
+    rng = np.random.default_rng(3)
+    values = np.concatenate(
+        [
+            rng.normal(1e300, 1e298, 64),
+            rng.normal(5.0, 0.25, 64),
+            rng.normal(-1e-299, 1e-301, 64),
+        ]
+    )
+    labels = np.repeat(np.arange(1, 4), 64).astype(np.uint8)
+    props = regionprops_intensity_std(
+        cp.asarray(labels[np.newaxis]), cp.asarray(values[np.newaxis])
+    )
+    for lab in range(3):
+        mean, std = _exact_mean_std(values[lab * 64 : (lab + 1) * 64], 0)
+        assert_allclose(props["intensity_std"][lab], std, rtol=1e-12)
+        assert_allclose(props["intensity_mean"][lab], mean, rtol=1e-12)
+
+
+@pytest.mark.parametrize("image_dtype", [cp.float32, cp.float64])
+@pytest.mark.parametrize("sample_std", [False, True])
+def test_intensity_std_nonfinite_single_pixel(image_dtype, sample_std):
+    # numpy.std of a single NaN or infinite value is NaN
+    labels = cp.asarray([[1, 2, 3, 4]], dtype=cp.uint8)
+    image = cp.asarray([[cp.nan, cp.inf, -cp.inf, 2.0]], dtype=image_dtype)
+    std = regionprops_intensity_std(labels, image, sample_std=sample_std)[
+        "intensity_std"
+    ]
+    expected = [
+        np.std(np.array([v]), ddof=int(sample_std))
+        for v in (np.nan, np.inf, -np.inf, 2.0)
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert_allclose(std, expected, equal_nan=True)
+
+
+def test_intensity_mean_wide_integers():
+    """The mean alone (one pass) of 64-bit values no longer wraps."""
+    image = cp.asarray(np.array([[2**63, 2**63 + 4096]], dtype=np.uint64))
+    labels = cp.ones(image.shape, dtype=cp.uint8)
+    props = regionprops_intensity_mean(labels, image, mean_dtype=cp.float64)
+    assert_allclose(props["intensity_mean"], [2**63 + 2048], rtol=1e-15)
+
+
+@pytest.mark.parametrize("position", [0, 37, 4095, 8191])
+def test_intensity_std_extreme_value_in_large_region(position):
+    """One extreme value anywhere in a large region sets the scaling flag
+    (also from lanes whose last run is flushed by another lane of the
+    warp)."""
+    rng = np.random.default_rng(position)
+    values = rng.normal(0.0, 1.0, 8192)
+    values[position] = 1e200
+    labels = cp.ones((1, 8192), dtype=cp.uint8)
+    props = regionprops_intensity_std(labels, cp.asarray(values[np.newaxis]))
+    mean, std = _exact_mean_std(values, 0)
+    assert_allclose(props["intensity_std"], [std], rtol=1e-12)
+    assert_allclose(props["intensity_mean"], [mean], rtol=1e-12)
