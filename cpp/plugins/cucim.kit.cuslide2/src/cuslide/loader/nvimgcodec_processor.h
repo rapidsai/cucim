@@ -34,8 +34,8 @@ struct RoiDecodeRequest
 {
     uint64_t location_index;  // Index in the location array
     uint32_t ifd_index;       // IFD (resolution level) index
-    uint32_t x;               // ROI start x
-    uint32_t y;               // ROI start y
+    int64_t x;                // ROI start x; may be negative
+    int64_t y;                // ROI start y; may be negative
     uint32_t width;           // ROI width
     uint32_t height;          // ROI height
 };
@@ -67,6 +67,7 @@ public:
      * @param batch_size Batch size for output
      * @param ifd_index IFD index (resolution level) to decode from
      * @param out_device Output device (CPU or CUDA)
+     * @param background_value Byte value for pixels outside the image
      */
     NvImageCodecProcessor(cuslide2::nvimgcodec::TiffFileParser& tiff_parser,
                           const int64_t* request_location,
@@ -74,7 +75,8 @@ public:
                           uint64_t location_len,
                           uint32_t batch_size,
                           uint32_t ifd_index,
-                          const cucim::io::Device& out_device);
+                          const cucim::io::Device& out_device,
+                          uint8_t background_value);
 
     ~NvImageCodecProcessor() override;
 
@@ -135,6 +137,10 @@ private:
     uint32_t roi_width_ = 0;
     uint32_t roi_height_ = 0;
     size_t roi_size_bytes_ = 0;
+    uint32_t image_width_ = 0;
+    uint32_t image_height_ = 0;
+    size_t pixel_bytes_ = 0;
+    uint8_t background_value_ = 0;
 
     // Device configuration
     cucim::io::Device out_device_;
@@ -161,9 +167,13 @@ private:
 
     // The loader submits the next output batch after consuming the previous
     // one. An output batch can contain multiple nvImageCodec decode calls.
+    // Regions that are not entirely inside the image are listed in
+    // outside_fills; those with no overlap are not decoded at all.
     struct PendingBatch
     {
         std::vector<cuslide2::nvimgcodec::BatchDecodeState> chunks;
+        std::vector<RoiDecodeRequest> outside_fills;
+        uint32_t item_count = 0;
         std::exception_ptr submission_error;
     };
     PendingBatch pending_batch_;
