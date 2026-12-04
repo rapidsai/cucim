@@ -358,7 +358,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         view.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_VIEW;
         view.struct_size = sizeof(nvimgcodecCodeStreamView_t);
         view.struct_next = nullptr;
-        view.image_idx = ifd_info.index;
+        select_ifd(view, ifd_info);
         view.region = region;
 
         nvimgcodecCodeStream_t roi_stream_raw = nullptr;
@@ -655,7 +655,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             view.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_VIEW;
             view.struct_size = sizeof(nvimgcodecCodeStreamView_t);
             view.struct_next = nullptr;
-            view.image_idx = ifd_info.index;  // Use IFD index for nvImageCodec page selection
+            select_ifd(view, ifd_info);
             view.region = nvregion;
 
             nvimgcodecCodeStream_t roi_stream_raw = nullptr;
@@ -954,7 +954,7 @@ BatchDecodeState schedule_batch_decode(
             view.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_VIEW;
             view.struct_size = sizeof(nvimgcodecCodeStreamView_t);
             view.struct_next = nullptr;
-            view.image_idx = ifd_info.index;
+            select_ifd(view, ifd_info);
             view.region = nvregion;
 
             nvimgcodecCodeStream_t roi_stream_raw = nullptr;
