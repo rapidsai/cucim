@@ -316,6 +316,68 @@ class TestBatchDecoding:
                 arr = np.asarray(r)
                 assert arr.shape == (256, 256, 3)
 
+    @pytest.mark.parametrize("batch_size", [1, 3])
+    def test_batch_read_regions_outside_image(
+        self, testimg_tiff_stripe_4096x4096_256, batch_size
+    ):
+        """Regions partially or fully outside the image decode in a batch.
+
+        The batch result must match single-region reads, and pixels outside
+        the image must hold the background value (0 for generic TIFF).
+        """
+        with open_image_cucim(testimg_tiff_stripe_4096x4096_256) as img:
+            width, height = img.size("XY")
+            size = (256, 256)
+            locations = [
+                (100, 100),  # inside
+                (-128, -64),  # partial, negative origin
+                (width - 128, 100),  # partial, right edge
+                (100, height - 32),  # partial, bottom edge
+                (-1000, -1000),  # fully outside, negative origin
+                (width + 10, height + 10),  # fully outside, past the end
+            ]
+            reference_results = [
+                np.asarray(img.read_region(loc, size, 0), copy=True)
+                for loc in locations
+            ]
+
+            gen = img.read_region(
+                locations, size, 0, batch_size=batch_size, num_workers=2
+            )
+            results = []
+            for batch in gen:
+                arr = np.asarray(batch, copy=True)
+                results.extend(arr if batch_size > 1 else [arr])
+
+            assert len(results) == len(locations)
+            for i, (arr, ref) in enumerate(zip(results, reference_results)):
+                np.testing.assert_array_equal(
+                    arr,
+                    ref,
+                    err_msg=f"Region {i} batch result differs from single decode",
+                )
+            np.testing.assert_array_equal(results[1][:64], 0)
+            np.testing.assert_array_equal(results[1][:, :128], 0)
+            np.testing.assert_array_equal(results[2][:, 128:], 0)
+            np.testing.assert_array_equal(results[3][32:], 0)
+            np.testing.assert_array_equal(results[4], 0)
+            np.testing.assert_array_equal(results[5], 0)
+
+    def test_batch_read_all_regions_outside_image(
+        self, testimg_tiff_stripe_4096x4096_256
+    ):
+        """A batch whose regions are all outside the image is background."""
+        with open_image_cucim(testimg_tiff_stripe_4096x4096_256) as img:
+            width, height = img.size("XY")
+            locations = [(-500, -500), (width, 0), (0, height)]
+            gen = img.read_region(
+                locations, (64, 64), 0, batch_size=3, num_workers=2
+            )
+            results = [np.asarray(b, copy=True) for b in gen]
+            assert len(results) == 1
+            assert results[0].shape == (3, 64, 64, 3)
+            np.testing.assert_array_equal(results[0], 0)
+
     def test_batch_read_multiresolution(
         self, testimg_tiff_stripe_4096x4096_256
     ):
@@ -511,3 +573,98 @@ class TestBatchDecodingScaling:
                     reference_results[i],
                     err_msg=f"Location {i} batch result differs from single decode",
                 )
+
+
+APERIO_LIKE_WIDTH = 1000
+APERIO_LIKE_HEIGHT = 700
+
+
+@pytest.fixture(scope="module")
+def aperio_like_tiff(tmp_path_factory):
+    import tifffile
+
+    path = tmp_path_factory.mktemp("aperio") / "aperio_like.svs"
+    image = np.full(
+        (APERIO_LIKE_HEIGHT, APERIO_LIKE_WIDTH, 3), 64, dtype=np.uint8
+    )
+    tifffile.imwrite(
+        path,
+        image,
+        tile=(256, 256),
+        photometric="rgb",
+        compression="zlib",
+        description=(
+            "Aperio Image Library v12.0.0\n"
+            f"{APERIO_LIKE_WIDTH}x{APERIO_LIKE_HEIGHT} -> "
+            f"{APERIO_LIKE_WIDTH}x{APERIO_LIKE_HEIGHT} - |AppMag = 20|MPP = 0.5"
+        ),
+        metadata=None,
+    )
+    return str(path)
+
+
+class TestOutOfImageBackground:
+    """Pixels outside the image use the format's background value.
+
+    Aperio SVS uses white (255) as background, unlike generic TIFF (0).
+    """
+
+    WIDTH = APERIO_LIKE_WIDTH
+    HEIGHT = APERIO_LIKE_HEIGHT
+
+    def _to_numpy(self, arr, device):
+        if device == "cuda":
+            import cupy as cp
+
+            return cp.asnumpy(cp.asarray(arr))
+        return np.asarray(arr, copy=True)
+
+    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    @pytest.mark.parametrize("num_workers", [0, 2])
+    def test_out_of_image_pixels_are_background(
+        self, aperio_like_tiff, device, num_workers
+    ):
+        if device == "cuda":
+            cp = pytest.importorskip("cupy")
+            if cp.cuda.runtime.getDeviceCount() == 0:
+                pytest.skip("No CUDA device available")
+
+        size = (128, 128)
+        locations = [
+            (-64, -32),  # partial, negative origin
+            (self.WIDTH - 64, 0),  # partial, right edge
+            (0, self.HEIGHT - 16),  # partial, bottom edge
+            (-500, -500),  # fully outside, negative origin
+            (self.WIDTH + 1, self.HEIGHT + 1),  # fully outside, past the end
+        ]
+        with open_image_cucim(aperio_like_tiff) as img:
+            assert img.size("XY") == [self.WIDTH, self.HEIGHT]
+            if num_workers == 0:
+                results = [
+                    self._to_numpy(
+                        img.read_region(loc, size, 0, device=device), device
+                    )
+                    for loc in locations
+                ]
+            else:
+                gen = img.read_region(
+                    locations,
+                    size,
+                    0,
+                    num_workers=num_workers,
+                    device=device,
+                )
+                results = [self._to_numpy(r, device) for r in gen]
+
+        assert len(results) == len(locations)
+        neg, right, bottom, outside_neg, outside_pos = results
+
+        np.testing.assert_array_equal(neg[:32], 255)
+        np.testing.assert_array_equal(neg[:, :64], 255)
+        np.testing.assert_array_equal(neg[32:, 64:], 64)
+        np.testing.assert_array_equal(right[:, 64:], 255)
+        np.testing.assert_array_equal(right[:, :64], 64)
+        np.testing.assert_array_equal(bottom[16:], 255)
+        np.testing.assert_array_equal(bottom[:16], 64)
+        np.testing.assert_array_equal(outside_neg, 255)
+        np.testing.assert_array_equal(outside_pos, 255)
