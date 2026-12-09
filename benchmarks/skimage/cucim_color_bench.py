@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
@@ -26,6 +26,10 @@ func_name_choices = [
     "lab2lch",
     "lch2lab",
     "xyz2lab",
+    "rgb2lab",
+    "lab2rgb",
+    "rgb2luv",
+    "luv2rgb",
     "lab2xyz",
     "rgba2rgb",
     "label2rgb",
@@ -42,6 +46,15 @@ class ColorBench(ImageBench):
             raise ValueError("shape must be 3 on the last axis")
         imaged = cupy.testing.shaped_random(self.shape, xp=cp, dtype=dtype, scale=1.0)
         image = cp.asnumpy(imaged)
+        if self.function_name in ("lab2rgb", "luv2rgb"):
+            # Generate valid Lab/Luv coordinates from RGB before timing.
+            to_color = (
+                skimage.color.rgb2lab
+                if self.function_name == "lab2rgb"
+                else skimage.color.rgb2luv
+            )
+            image = to_color(image).astype(dtype, copy=False)
+            imaged = cp.asarray(image)
         self.args_cpu = (image,)
         self.args_gpu = (imaged,)
 
@@ -257,6 +270,10 @@ def main(args):
             "lab2lch",
             "lch2lab",
             "xyz2lab",
+            "rgb2lab",
+            "lab2rgb",
+            "rgb2luv",
+            "luv2rgb",
             "lab2xyz",
         ]:
             B = ColorBench(
