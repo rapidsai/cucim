@@ -595,6 +595,7 @@ repos:
             cpp/plugins/cucim[.]kit[.]cuslide/src/cuslide/jpeg/libjpeg_turbo[.]cpp$
           )
       - id: verify-alpha-spec
+        args: ["--fix", "--mode", "release"]
       - id: verify-dependencies
       - id: verify-pyproject-license
       - id: verify-hardcoded-version
