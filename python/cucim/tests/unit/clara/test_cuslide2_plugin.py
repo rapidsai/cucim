@@ -265,3 +265,83 @@ def test_cuslide2_cached_and_batched_deflate(tmp_path, batch_size):
     for key, outcome in result.items():
         assert "error" not in outcome, (key, outcome)
         _assert_read_pixels(key, outcome, image, batch_size, tolerance=0)
+
+
+_CHECK_LEVELS = textwrap.dedent(
+    """
+    import json, sys
+    import cupy as cp
+    import numpy as np
+    from cucim import CuImage
+
+    img = CuImage(sys.argv[1])
+    res = img.resolutions
+    out = {
+        "level_count": res["level_count"],
+        "level_dimensions": [list(d) for d in res["level_dimensions"]],
+        "regions": {},
+    }
+    for level in range(res["level_count"]):
+        for device in ("cpu", "cuda"):
+            region = img.read_region((8, 4), (40, 24), level=level, device=device)
+            region = cp.asnumpy(cp.asarray(region)) if device == "cuda" else np.asarray(region)
+            out["regions"][f"{level}-{device}"] = region.tolist()
+    print("RESULT" + json.dumps(out))
+    """
+)
+
+
+def _write_ome_subifd_pyramid(path, image, n_levels):
+    """An OME-TIFF with its pyramid in SubIFDs, followed by a label image.
+
+    The label is a second OME image in the top-level IFD chain, smaller than
+    the base level, as a slide label or overview is.
+    """
+    with tifffile.TiffWriter(path, ome=True) as tif:
+        tif.write(
+            image,
+            photometric="rgb",
+            tile=(TILE, TILE),
+            compression="adobe_deflate",
+            subifds=n_levels - 1,
+            metadata={"axes": "YXS"},
+        )
+        for level in range(1, n_levels):
+            tif.write(
+                image[:: 2**level, :: 2**level],
+                photometric="rgb",
+                tile=(TILE, TILE),
+                compression="adobe_deflate",
+                subfiletype=1,
+            )
+        tif.write(
+            np.full((96, 160, 3), 200, np.uint8),
+            photometric="rgb",
+            compression="adobe_deflate",
+            metadata={"axes": "YXS"},
+        )
+
+
+@pytest.mark.parametrize("n_levels", [1, 3])
+def test_cuslide2_ome_subifd_pyramid(tmp_path, n_levels):
+    """Levels of an OME-TIFF come from SubIFDs, never from other images."""
+    image = _make_image()
+    path = tmp_path / "pyramid.ome.tif"
+    _write_ome_subifd_pyramid(path, image, n_levels)
+    series = tifffile.TiffFile(path).series
+    assert len(series) == 2 and len(series[0].levels) == n_levels
+
+    result = _run_cuslide2(path, _CHECK_LEVELS)
+
+    assert result["level_count"] == n_levels
+    assert result["level_dimensions"] == [
+        [image.shape[1] // 2**k, image.shape[0] // 2**k]
+        for k in range(n_levels)
+    ]
+    for level in range(n_levels):
+        expected = image[:: 2**level, :: 2**level][4:28, 8:48]
+        for device in ("cpu", "cuda"):
+            region = np.asarray(result["regions"][f"{level}-{device}"])
+            np.testing.assert_array_equal(
+                region, expected, err_msg=f"level {level} on {device}"
+            )
