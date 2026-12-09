@@ -1,3 +1,49 @@
+# cucim 26.12.00 (9 Dec 2026)
+
+### 🚨 Breaking Changes
+* Port the Python bindings to nanobind, ship cp312-abi3 wheels, and use the C++11 string ABI by @gigony in https://github.com/rapidsai/cucim/pull/1188
+* Update cuslide2 to nvImageCodec 0.10.0 by @cdinea in https://github.com/rapidsai/cucim/pull/1223
+* regionprops: fix bugs in `cucim.skimage.measure.regionprops_table` by @grlee77 in https://github.com/rapidsai/cucim/pull/1196
+* Route device allocations through a CCCL memory resource by @cdinea in https://github.com/rapidsai/cucim/pull/1147
+### 🐛 Bug Fixes
+* Skip tests when GitLab rate-limits sample data downloads by @grlee77 in https://github.com/rapidsai/cucim/pull/1190
+* Fix missing comma in `cucim.core.operations.color.__all__` by @Anai-Guo in https://github.com/rapidsai/cucim/pull/1158
+* Avoid CMake 4.5 CUDA target export incompatibility by @vyasr in https://github.com/rapidsai/cucim/pull/1236
+* cuslide2: make `pip install cucim-cu13` work and add tests for this by @grlee77 in https://github.com/rapidsai/cucim/pull/1219
+* Build the wheel with a single copy of libcucim by @grlee77 in https://github.com/rapidsai/cucim/pull/1220
+* conda: build and package the cuslide2 plugin in libcucim by @grlee77 in https://github.com/rapidsai/cucim/pull/1221
+* cuslide2: raise an error instead of returning zeros when no JPEG 2000 decoder is loaded by @grlee77 in https://github.com/rapidsai/cucim/pull/1222
+* Fix `label2rgb` out-of-bounds GPU read when `bg_color=None` by @grlee77 in https://github.com/rapidsai/cucim/pull/1249
+* Fix custom-center rotation and channel offsets by @grlee77 in https://github.com/rapidsai/cucim/pull/1184
+* Fix POSIX GPU read completion and aligned `O_DIRECT` tail offsets by @grlee77 in https://github.com/rapidsai/cucim/pull/1244
+### 📖 Documentation
+* [REVIEW] Update NVIDIA cuCIM branding and documentation links by @gigony in https://github.com/rapidsai/cucim/pull/1179
+### 🛠️ Improvements
+* docs-build: switch to RTX Pro 6000 by @jameslamb in https://github.com/rapidsai/cucim/pull/1156
+* RM unused version-map parameter from GHA workflows by @josephine-wolf-oberholtzer in https://github.com/rapidsai/cucim/pull/1160
+* Use new `verify-dependencies` hook from pre-commit-hooks by @KyleFromNVIDIA in https://github.com/rapidsai/cucim/pull/1161
+* Forward-merge release/26.10 into main by @jakirkham in https://github.com/rapidsai/cucim/pull/1168
+* Drop Python 3.11 support by @jameslamb in https://github.com/rapidsai/cucim/pull/1177
+* Seed pre-commit cache from main builds by @bdice in https://github.com/rapidsai/cucim/pull/1172
+* Use new `constraints` type from DFG by @KyleFromNVIDIA in https://github.com/rapidsai/cucim/pull/1185
+* Remove CI telemetry setup and reporting by @msarahan in https://github.com/rapidsai/cucim/pull/1181
+* Remove `constraints` argument from `rapids-generate-pip-constraints` by @KyleFromNVIDIA in https://github.com/rapidsai/cucim/pull/1186
+* Build and test with CUDA 13.4.3 by @jameslamb in https://github.com/rapidsai/cucim/pull/1193
+* ci: Revert matrix_type overrides in for CUDA 13.4 by @jameslamb in https://github.com/rapidsai/cucim/pull/1199
+* Port all conda recipes to `rattler-build` & use strict channel priority by @gforsyth in https://github.com/rapidsai/cucim/pull/864
+* Use #pragma once instead of include guards by @gigony in https://github.com/rapidsai/cucim/pull/1230
+* Install CCCL via rapids-cmake by @grlee77 in https://github.com/rapidsai/cucim/pull/1241
+* Complete scheduled cuCIM 26.12 deprecations by @grlee77 in https://github.com/rapidsai/cucim/pull/1203
+* Improve performance of spline prefiltering by @grlee77 in https://github.com/rapidsai/cucim/pull/1182
+* Image pyramid performance: reduce filtering, downsampling, and clipping overhead by @grlee77 in https://github.com/rapidsai/cucim/pull/1183
+* Build with C++20 and use std::format by @gigony in https://github.com/rapidsai/cucim/pull/1229
+* Increase conda Python pytest timeout to 40m by @bdice in https://github.com/rapidsai/cucim/pull/1268
+
+## New Contributors
+* @Anai-Guo made their first contribution in https://github.com/rapidsai/cucim/pull/1158
+
+**Full Changelog**: https://github.com/rapidsai/cucim/compare/v26.12.00a...release/26.12
+
 # cucim 26.10.00 (7 Oct 2026)
 
 ### 🐛 Bug Fixes
