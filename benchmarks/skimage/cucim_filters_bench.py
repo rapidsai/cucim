@@ -1,9 +1,10 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
 import os
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import skimage
@@ -12,6 +13,16 @@ from _image_bench import ImageBench
 
 import cucim.skimage
 import cucim.skimage.filters
+
+
+class ThresholdLiBench(ImageBench):
+    def set_args(self, dtype):
+        super().set_args(dtype)
+        if dtype == np.dtype("uint16"):
+            # Expand the camera image across the native 16-bit intensity range.
+            image = self.args_cpu[0] * 257
+            self.args_cpu = (image,)
+            self.args_gpu = (cp.asarray(image),)
 
 
 def main(args):
@@ -173,7 +184,10 @@ def main(args):
         if function_name in ["gaussian", "unsharp_mask"]:
             fixed_kwargs["channel_axis"] = -1 if shape[-1] == 3 else None
 
-        B = ImageBench(
+        bench_class = (
+            ThresholdLiBench if function_name == "threshold_li" else ImageBench
+        )
+        B = bench_class(
             function_name=function_name,
             shape=shape,
             dtypes=dtypes,
