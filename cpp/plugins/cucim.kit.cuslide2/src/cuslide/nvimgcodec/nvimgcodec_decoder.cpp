@@ -10,6 +10,7 @@
 #include <nvimgcodec.h>
 #endif
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 #include <cstddef>
@@ -283,6 +284,71 @@ DecodePixelSpec resolve_decode_pixel_spec(const IfdInfo& ifd_info)
     }
 
     return spec;
+}
+
+// ============================================================================
+// Out-of-Image Region Handling
+// ============================================================================
+
+bool region_intersects_image(int64_t x, int64_t y, uint32_t width, uint32_t height,
+                             uint32_t image_width, uint32_t image_height)
+{
+    return x < static_cast<int64_t>(image_width) && y < static_cast<int64_t>(image_height) &&
+           x + static_cast<int64_t>(width) > 0 && y + static_cast<int64_t>(height) > 0;
+}
+
+bool region_inside_image(int64_t x, int64_t y, uint32_t width, uint32_t height,
+                         uint32_t image_width, uint32_t image_height)
+{
+    return x >= 0 && y >= 0 && x + static_cast<int64_t>(width) <= static_cast<int64_t>(image_width) &&
+           y + static_cast<int64_t>(height) <= static_cast<int64_t>(image_height);
+}
+
+void fill_outside_image(uint8_t* buffer, bool on_device, cudaStream_t cuda_stream,
+                        int64_t x, int64_t y, uint32_t width, uint32_t height,
+                        uint32_t image_width, uint32_t image_height,
+                        size_t pixel_bytes, uint8_t value)
+{
+    const size_t row_stride = static_cast<size_t>(width) * pixel_bytes;
+    auto fill = [&](uint32_t col, uint32_t row, uint32_t cols, uint32_t rows) {
+        if (cols == 0 || rows == 0)
+        {
+            return;
+        }
+        uint8_t* dest = buffer + static_cast<size_t>(row) * row_stride + static_cast<size_t>(col) * pixel_bytes;
+        const size_t fill_bytes = static_cast<size_t>(cols) * pixel_bytes;
+        if (on_device)
+        {
+            if (cudaMemset2DAsync(dest, row_stride, value, fill_bytes, rows, cuda_stream) != cudaSuccess)
+            {
+                throw std::runtime_error("Failed to fill the out-of-image area of a GPU region");
+            }
+        }
+        else
+        {
+            for (uint32_t r = 0; r < rows; ++r)
+            {
+                std::memset(dest + static_cast<size_t>(r) * row_stride, value, fill_bytes);
+            }
+        }
+    };
+
+    if (!region_intersects_image(x, y, width, height, image_width, image_height))
+    {
+        fill(0, 0, width, height);
+        return;
+    }
+
+    // Inside part of the region, in region coordinates: [left, right) x [top, bottom).
+    const auto left = static_cast<uint32_t>(std::max<int64_t>(0, -x));
+    const auto top = static_cast<uint32_t>(std::max<int64_t>(0, -y));
+    const auto right = static_cast<uint32_t>(std::min<int64_t>(width, static_cast<int64_t>(image_width) - x));
+    const auto bottom = static_cast<uint32_t>(std::min<int64_t>(height, static_cast<int64_t>(image_height) - y));
+
+    fill(0, 0, width, top);
+    fill(0, bottom, width, height - bottom);
+    fill(0, top, left, bottom - top);
+    fill(right, top, width - right, bottom - top);
 }
 
 // ============================================================================
@@ -646,10 +712,10 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             nvregion.struct_size = sizeof(nvimgcodecRegion_t);
             nvregion.struct_next = nullptr;
             nvregion.ndim = 2;
-            nvregion.start[0] = region.y;  // row
-            nvregion.start[1] = region.x;  // col
-            nvregion.end[0] = region.y + region.height;
-            nvregion.end[1] = region.x + region.width;
+            nvregion.start[0] = static_cast<int>(region.y);  // row
+            nvregion.start[1] = static_cast<int>(region.x);  // col
+            nvregion.end[0] = static_cast<int>(region.y + region.height);
+            nvregion.end[1] = static_cast<int>(region.x + region.width);
 
             nvimgcodecCodeStreamView_t view{};
             view.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_VIEW;
@@ -945,10 +1011,10 @@ BatchDecodeState schedule_batch_decode(
             nvregion.struct_size = sizeof(nvimgcodecRegion_t);
             nvregion.struct_next = nullptr;
             nvregion.ndim = 2;
-            nvregion.start[0] = region.y;
-            nvregion.start[1] = region.x;
-            nvregion.end[0] = region.y + region.height;
-            nvregion.end[1] = region.x + region.width;
+            nvregion.start[0] = static_cast<int>(region.y);
+            nvregion.start[1] = static_cast<int>(region.x);
+            nvregion.end[0] = static_cast<int>(region.y + region.height);
+            nvregion.end[1] = static_cast<int>(region.x + region.width);
 
             nvimgcodecCodeStreamView_t view{};
             view.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_VIEW;

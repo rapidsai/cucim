@@ -41,10 +41,12 @@ NvImageCodecProcessor::NvImageCodecProcessor(
     uint64_t location_len,
     uint32_t batch_size,
     uint32_t ifd_index,
-    const cucim::io::Device& out_device)
+    const cucim::io::Device& out_device,
+    uint8_t background_value)
     : cucim::loader::BatchDataProcessor(batch_size),
       tiff_parser_(tiff_parser),
       ifd_index_(ifd_index),
+      background_value_(background_value),
       out_device_(out_device),
       request_location_(request_location),
       location_len_(location_len)
@@ -62,6 +64,9 @@ NvImageCodecProcessor::NvImageCodecProcessor(
     const auto& ifd_info = tiff_parser_.get_ifd(ifd_index_);
     uint32_t num_channels = ifd_info.num_channels > 0 ? ifd_info.num_channels : 3;
     roi_size_bytes_ = static_cast<size_t>(roi_width_) * roi_height_ * num_channels;
+    image_width_ = ifd_info.width;
+    image_height_ = ifd_info.height;
+    pixel_bytes_ = static_cast<size_t>(num_channels) * (ifd_info.bits_per_sample > 8 ? 2 : 1);
 
     // Determine output memory type
     std::string device_str = std::string(out_device_);
@@ -159,9 +164,10 @@ uint32_t NvImageCodecProcessor::request(std::deque<uint32_t>& batch_item_counts,
         return 0;
     }
 
-    assert(pending_batch_.chunks.empty() && !pending_batch_.submission_error);
+    assert(pending_batch_.chunks.empty() && pending_batch_.outside_fills.empty() && !pending_batch_.submission_error);
     const auto count = static_cast<uint32_t>(std::min<uint64_t>(batch_size_, location_len_ - next_decode_index_));
     const uint64_t end = next_decode_index_ + count;
+    pending_batch_.item_count = count;
 
     // Queue failures with the batch they belong to. A prefetch failure must
     // not prevent next_data() from returning the previous, successful batch.
@@ -174,21 +180,32 @@ uint32_t NvImageCodecProcessor::request(std::deque<uint32_t>& batch_item_counts,
             requests.reserve(chunk_end - next_decode_index_);
             for (uint64_t i = next_decode_index_; i < chunk_end; ++i)
             {
-                requests.push_back({ i,
-                                     ifd_index_,
-                                     static_cast<uint32_t>(request_location_[i * 2]),
-                                     static_cast<uint32_t>(request_location_[i * 2 + 1]),
-                                     roi_width_,
-                                     roi_height_ });
+                const RoiDecodeRequest req{ i,          ifd_index_,  request_location_[i * 2], request_location_[i * 2 + 1],
+                                            roi_width_, roi_height_ };
+                if (!cuslide2::nvimgcodec::region_inside_image(
+                        req.x, req.y, req.width, req.height, image_width_, image_height_))
+                {
+                    pending_batch_.outside_fills.push_back(req);
+                    // nvImageCodec rejects a region with no pixels in the image.
+                    if (!cuslide2::nvimgcodec::region_intersects_image(
+                            req.x, req.y, req.width, req.height, image_width_, image_height_))
+                    {
+                        continue;
+                    }
+                }
+                requests.push_back(req);
             }
 
-            auto state = schedule_roi_batch(requests);
-            if (!state.is_valid())
+            if (!requests.empty())
             {
-                throw std::runtime_error(std::format("Failed to schedule IFD[{}] batch decode with nvImageCodec",
-                                                     ifd_index_));
+                auto state = schedule_roi_batch(requests);
+                if (!state.is_valid())
+                {
+                    throw std::runtime_error(std::format(
+                        "Failed to schedule IFD[{}] batch decode with nvImageCodec", ifd_index_));
+                }
+                pending_batch_.chunks.push_back(std::move(state));
             }
-            pending_batch_.chunks.push_back(std::move(state));
             next_decode_index_ = chunk_end;
         }
     }
@@ -223,12 +240,11 @@ uint32_t NvImageCodecProcessor::wait_batch(uint32_t index_in_task,
     {
         std::rethrow_exception(batch.submission_error);
     }
-    if (batch.chunks.empty())
+    if (batch.item_count == 0)
     {
         throw std::runtime_error(std::format("No pending nvImageCodec batch for IFD[{}]", ifd_index_));
     }
 
-    uint32_t decoded = 0;
     for (auto& chunk : batch.chunks)
     {
         const auto results = cuslide2::nvimgcodec::wait_batch_decode(chunk);
@@ -239,9 +255,31 @@ uint32_t NvImageCodecProcessor::wait_batch(uint32_t index_in_task,
                                                  "Check that nvTIFF and the required codec libraries are installed.",
                                                  ifd_index_));
         }
-        decoded += static_cast<uint32_t>(results.size());
     }
-    return decoded;
+
+    // Runs after the decodes complete, since nvImageCodec writes the
+    // out-of-image pixels of a partially covered region as zeros.
+    if (!batch.outside_fills.empty())
+    {
+        for (const auto& req : batch.outside_fills)
+        {
+            uint8_t* buffer = output_buffer_provider_ ? output_buffer_provider_(req.location_index) : nullptr;
+            if (!buffer)
+            {
+                throw std::runtime_error(
+                    std::format("No output buffer for IFD[{}] region {}", ifd_index_, req.location_index));
+            }
+            cuslide2::nvimgcodec::fill_outside_image(buffer, use_device_memory_, decode_stream_, req.x, req.y,
+                                                     req.width, req.height, image_width_, image_height_,
+                                                     pixel_bytes_, background_value_);
+        }
+        if (use_device_memory_ && cudaStreamSynchronize(decode_stream_) != cudaSuccess)
+        {
+            throw std::runtime_error(
+                std::format("Failed to fill out-of-image pixels for IFD[{}] batch", ifd_index_));
+        }
+    }
+    return batch.item_count;
 }
 
 std::shared_ptr<cucim::cache::ImageCacheValue> NvImageCodecProcessor::wait_for_processing(uint32_t index)
