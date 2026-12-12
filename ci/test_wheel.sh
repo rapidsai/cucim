@@ -30,8 +30,30 @@ else
     DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends libopenslide0
 fi
 
+# CI provides CUPY_CACHE_DIR through the reusable workflow's cache-environment input.
+# Resolve a workspace-relative value so it remains valid if tests change working directories.
+if [[ -n "${CUPY_CACHE_DIR:-}" ]]; then
+  if [[ "${CUPY_CACHE_DIR}" != /* ]]; then
+    CUPY_CACHE_DIR="$(realpath -m "${CUPY_CACHE_DIR}")"
+  fi
+  export CUPY_CACHE_DIR
+  mkdir -p "${CUPY_CACHE_DIR}"
+  rapids-logger "CuPy kernel cache ${CUPY_CACHE_DIR}: $(find "${CUPY_CACHE_DIR}" -type f | wc -l) files before the tests"
+fi
+
+EXITCODE=0
+trap "EXITCODE=1" ERR
+set +e
+
 python -m pytest \
   --junitxml="${RAPIDS_TESTS_DIR}/junit-cucim.xml" \
   --numprocesses=8 \
   --dist=worksteal \
   ./python/cucim
+
+if [[ -n "${CUPY_CACHE_DIR:-}" ]]; then
+  rapids-logger "CuPy kernel cache ${CUPY_CACHE_DIR}: $(find "${CUPY_CACHE_DIR}" -type f | wc -l) files ($(du -sh "${CUPY_CACHE_DIR}" | cut -f1)) after the tests"
+fi
+
+rapids-logger "Test script exiting with value: $EXITCODE"
+exit ${EXITCODE}

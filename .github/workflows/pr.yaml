@@ -220,6 +220,26 @@ jobs:
       build_type: pull-request
       script: ci/test_python.sh
       matrix_type: pull-request
+      cache-paths: .cache/cupy
+      cache-key-prefix: cupy-conda-v1
+      # Caches are immutable. Re-key when Python sources, tests, or dependencies change so a
+      # completed main run can save newly compiled kernels; restore a compatible earlier archive first.
+      cache-key-files: |
+        python/cucim/src/**
+        python/cucim/tests/**
+        dependencies.yaml
+      # CuPy NVRTC cubins are independent of the Python interpreter version.
+      cache-key-matrix-fields: |
+        CUDA_VER
+        ARCH
+        LINUX_VER
+        GPU
+        DRIVER
+        DEPENDENCIES
+      # PRs restore a compatible main cache but do not create merge-ref-scoped entries.
+      cache-read-only: true
+      cache-environment: |
+        CUPY_CACHE_DIR=.cache/cupy
   docs-build-matrix:
     permissions:
       contents: read
@@ -311,3 +331,23 @@ jobs:
       build_type: pull-request
       script: ci/test_wheel.sh
       matrix_type: pull-request
+      cache-paths: .cache/cupy
+      cache-key-prefix: cupy-wheel-v1
+      # Caches are immutable. Re-key when Python sources, tests, or dependencies change so a
+      # completed main run can save newly compiled kernels; restore a compatible earlier archive first.
+      cache-key-files: |
+        python/cucim/src/**
+        python/cucim/tests/**
+        dependencies.yaml
+      # CuPy NVRTC cubins are independent of the Python interpreter version.
+      cache-key-matrix-fields: |
+        CUDA_VER
+        ARCH
+        LINUX_VER
+        GPU
+        DRIVER
+        DEPENDENCIES
+      # PRs restore a compatible main cache but do not create merge-ref-scoped entries.
+      cache-read-only: true
+      cache-environment: |
+        CUPY_CACHE_DIR=.cache/cupy
