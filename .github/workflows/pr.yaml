@@ -236,8 +236,8 @@ jobs:
         GPU
         DRIVER
         DEPENDENCIES
-      # TEMPORARY: allow PR cache writes to validate save/restore before reverting to true.
-      cache-read-only: false
+      # PRs restore a compatible main cache but do not create merge-ref-scoped entries.
+      cache-read-only: true
       cache-environment: |
         CUPY_CACHE_DIR=.cache/cupy
   docs-build-matrix:
@@ -347,7 +347,7 @@ jobs:
         GPU
         DRIVER
         DEPENDENCIES
-      # TEMPORARY: allow PR cache writes to validate save/restore before reverting to true.
-      cache-read-only: false
+      # PRs restore a compatible main cache but do not create merge-ref-scoped entries.
+      cache-read-only: true
       cache-environment: |
         CUPY_CACHE_DIR=.cache/cupy
