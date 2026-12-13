@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2009-2022 the scikit-image team
-# SPDX-FileCopyrightText: Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 import cupy as cp
@@ -11,16 +11,13 @@ from cucim.skimage._shared._warnings import expected_warnings
 from cucim.skimage._shared.utils import _supported_float_type
 from cucim.skimage.metrics import structural_similarity
 
-# need exact NumPy seed here. (CuPy as it won't be identical)
-np.random.seed(5)
+# need exact NumPy RandomState(5) here (CuPy won't be identical)
+_cam_rng = np.random.RandomState(5)
 cam = cp.asarray(data.camera())
 sigma = 20.0
-noise = cp.asarray(sigma * np.random.randn(*cam.shape))
+noise = cp.asarray(sigma * _cam_rng.randn(*cam.shape))
 cam_noisy = cp.clip(cam + noise, 0, 255)
 cam_noisy = cam_noisy.astype(cam.dtype)
-
-
-cp.random.seed(1234)
 
 assert_equal = cp.testing.assert_array_equal
 assert_almost_equal = cp.testing.assert_array_almost_equal
@@ -100,12 +97,13 @@ def test_structural_similarity_grad(seed, dtype):
 )
 def test_structural_similarity_dtype(dtype):
     N = 30
-    X = np.random.rand(N, N)
-    Y = np.random.rand(N, N)
+    rng = np.random.default_rng(1234)
+    X = rng.random((N, N))
+    Y = rng.random((N, N))
     if np.dtype(dtype).kind in "iub":
         data_range = 255.0
         X = (X * 255).astype(dtype)
-        Y = (X * 255).astype(dtype)
+        Y = (Y * 255).astype(dtype)
     else:
         data_range = 1.0
         X = X.astype(dtype, copy=False)
@@ -122,8 +120,9 @@ def test_structural_similarity_dtype(dtype):
 @pytest.mark.parametrize("channel_axis", [0, 1, 2, -1])
 def test_structural_similarity_multichannel(channel_axis):
     N = 100
-    X = (cp.random.rand(N, N) * 255).astype(cp.uint8)
-    Y = (cp.random.rand(N, N) * 255).astype(cp.uint8)
+    rng = cp.random.default_rng(1234)
+    X = (rng.random((N, N)) * 255).astype(cp.uint8)
+    Y = (rng.random((N, N)) * 255).astype(cp.uint8)
 
     S1 = structural_similarity(X, Y, win_size=3)
 
@@ -163,10 +162,11 @@ def test_structural_similarity_multichannel(channel_axis):
 def test_structural_similarity_nD(dtype):
     # test 1D through 4D on small random arrays
     N = 10
+    rng = cp.random.default_rng(1234)
     for ndim in range(1, 5):
         xsize = [N] * 5
-        X = (cp.random.rand(*xsize) * 255).astype(dtype)
-        Y = (cp.random.rand(*xsize) * 255).astype(dtype)
+        X = (rng.random(xsize) * 255).astype(dtype)
+        Y = (rng.random(xsize) * 255).astype(dtype)
 
         mssim = structural_similarity(X, Y, win_size=3, data_range=255.0)
         assert mssim.dtype == cp.float64
@@ -177,7 +177,8 @@ def test_structural_similarity_multichannel_chelsea():
     # color image example
     Xc = cp.asarray(data.chelsea())
     sigma = 15.0
-    Yc = cp.clip(Xc + sigma * cp.random.randn(*Xc.shape), 0, 255)
+    rng = cp.random.default_rng(1234)
+    Yc = cp.clip(Xc + sigma * rng.standard_normal(Xc.shape), 0, 255)
     Yc = Yc.astype(Xc.dtype)
 
     # multichannel result should be mean of the individual channel results
