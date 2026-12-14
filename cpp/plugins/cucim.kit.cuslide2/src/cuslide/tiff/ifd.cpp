@@ -445,7 +445,8 @@ bool IFD::read([[maybe_unused]] const TIFF* tiff,
             adjusted_location_len,
             batch_size,
             static_cast<uint32_t>(ifd_index_),
-            out_device);
+            out_device,
+            tiff->background_value_);
 
         prefetch_factor = nvimgcodec_processor->preferred_loader_prefetch_factor();
         batch_processor = std::move(nvimgcodec_processor);
@@ -567,14 +568,14 @@ bool IFD::read([[maybe_unused]] const TIFF* tiff,
 
         if (out_device.type() == cucim::io::DeviceType::kCUDA)
         {
-            if (cudaMemset(output_buffer, 0, one_raster_size) != cudaSuccess)
+            if (cudaMemset(output_buffer, tiff->background_value_, one_raster_size) != cudaSuccess)
             {
                 throw std::runtime_error("Failed to clear GPU buffer for out-of-bounds region");
             }
         }
         else
         {
-            std::memset(output_buffer, 0, one_raster_size);
+            std::memset(output_buffer, tiff->background_value_, one_raster_size);
         }
 
         out_image_data->container.data = output_buffer;
@@ -923,6 +924,21 @@ bool IFD::read([[maybe_unused]] const TIFF* tiff,
         sx, sy, w, h,
         output_buffer,
         out_device);
+
+    if (success && !::cuslide2::nvimgcodec::region_inside_image(sx, sy, static_cast<uint32_t>(w),
+                                                                static_cast<uint32_t>(h), width_, height_))
+    {
+        // nvImageCodec writes the out-of-image pixels as zeros.
+        const bool on_device = out_device.type() == cucim::io::DeviceType::kCUDA;
+        ::cuslide2::nvimgcodec::fill_outside_image(output_buffer, on_device, nullptr, sx, sy,
+                                                   static_cast<uint32_t>(w), static_cast<uint32_t>(h), width_,
+                                                   height_, static_cast<size_t>(n_ch) * bytes_per_sample,
+                                                   tiff->background_value_);
+        if (on_device && cudaStreamSynchronize(nullptr) != cudaSuccess)
+        {
+            throw std::runtime_error("Failed to fill out-of-image pixels of a GPU region");
+        }
+    }
 
     if (success)
     {

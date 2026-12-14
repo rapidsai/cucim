@@ -71,11 +71,35 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
  */
 struct RoiRegion
 {
-    uint32_t x;          // Starting x coordinate (column)
-    uint32_t y;          // Starting y coordinate (row)
+    int64_t x;           // Starting x coordinate (column); may be negative
+    int64_t y;           // Starting y coordinate (row); may be negative
     uint32_t width;      // Width of region in pixels
     uint32_t height;     // Height of region in pixels
 };
+
+/**
+ * @brief Whether a region placed at (x, y) overlaps an image at all.
+ */
+bool region_intersects_image(int64_t x, int64_t y, uint32_t width, uint32_t height,
+                             uint32_t image_width, uint32_t image_height);
+
+/**
+ * @brief Whether a region placed at (x, y) lies entirely inside an image.
+ */
+bool region_inside_image(int64_t x, int64_t y, uint32_t width, uint32_t height,
+                         uint32_t image_width, uint32_t image_height);
+
+/**
+ * @brief Set the pixels of a decoded region that fall outside the image to @p value.
+ *
+ * @p buffer holds a tightly packed width x height raster whose top-left pixel is
+ * image pixel (x, y). Pixels inside the image are left untouched. Device buffers
+ * are filled asynchronously on @p cuda_stream; the caller synchronizes.
+ */
+void fill_outside_image(uint8_t* buffer, bool on_device, cudaStream_t cuda_stream,
+                        int64_t x, int64_t y, uint32_t width, uint32_t height,
+                        uint32_t image_width, uint32_t image_height,
+                        size_t pixel_bytes, uint8_t value);
 
 /**
  * @brief Result of batch decoding for a single region
