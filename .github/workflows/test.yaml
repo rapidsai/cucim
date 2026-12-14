@@ -37,11 +37,32 @@ jobs:
     uses: rapidsai/shared-workflows/.github/workflows/conda-python-tests.yaml@main
     with:
       build_type: ${{ inputs.build_type }}
+      # Always include pull-request here to warm the CuPy kernel cache for PRs
+      matrix_type: nightly,pull-request
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
       script: ci/test_python.sh
       sha: ${{ inputs.sha }}
-      matrix_type: nightly
+      cache-paths: .cache/cupy
+      cache-key-prefix: cupy-conda-v1
+      # Caches are immutable. Re-key when Python sources, tests, or dependencies change so a
+      # completed main run can save newly compiled kernels; restore a compatible earlier archive first.
+      cache-key-files: |
+        python/cucim/src/**
+        python/cucim/tests/**
+        dependencies.yaml
+      # CuPy NVRTC cubins are independent of the Python interpreter version.
+      cache-key-matrix-fields: |
+        CUDA_VER
+        ARCH
+        LINUX_VER
+        GPU
+        DRIVER
+        DEPENDENCIES
+      # Only main builds populate the cache shared by PRs.
+      cache-read-only: ${{ inputs.branch != 'main' }}
+      cache-environment: |
+        CUPY_CACHE_DIR=.cache/cupy
   wheel-tests:
     permissions:
       actions: read
@@ -52,8 +73,29 @@ jobs:
     uses: rapidsai/shared-workflows/.github/workflows/wheels-test.yaml@main
     with:
       build_type: ${{ inputs.build_type }}
+      # Always include pull-request here to warm the CuPy kernel cache for PRs
+      matrix_type: nightly,pull-request
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
       sha: ${{ inputs.sha }}
       script: ci/test_wheel.sh
-      matrix_type: nightly
+      cache-paths: .cache/cupy
+      cache-key-prefix: cupy-wheel-v1
+      # Caches are immutable. Re-key when Python sources, tests, or dependencies change so a
+      # completed main run can save newly compiled kernels; restore a compatible earlier archive first.
+      cache-key-files: |
+        python/cucim/src/**
+        python/cucim/tests/**
+        dependencies.yaml
+      # CuPy NVRTC cubins are independent of the Python interpreter version.
+      cache-key-matrix-fields: |
+        CUDA_VER
+        ARCH
+        LINUX_VER
+        GPU
+        DRIVER
+        DEPENDENCIES
+      # Only main builds populate the cache shared by PRs.
+      cache-read-only: ${{ inputs.branch != 'main' }}
+      cache-environment: |
+        CUPY_CACHE_DIR=.cache/cupy
