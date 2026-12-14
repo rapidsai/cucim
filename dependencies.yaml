@@ -46,6 +46,10 @@ files:
       table: build-system
     includes:
       - rapids_build_setuptools
+  py_rapids_build_cucim:
+    output: none
+    includes:
+      - build
   py_run:
     output: pyproject
     pyproject_dir: python/cucim
