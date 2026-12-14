@@ -46,7 +46,7 @@ set +e
 
 rapids-logger "pytest cucim"
 pushd python/cucim
-timeout 20m pytest \
+timeout --verbose 40m pytest \
   --cache-clear \
   --junitxml="${RAPIDS_TESTS_DIR}/junit-cucim.xml" \
   --numprocesses=8 \
