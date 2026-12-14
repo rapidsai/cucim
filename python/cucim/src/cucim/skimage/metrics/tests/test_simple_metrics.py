@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: 2009-2022 the scikit-image team
-# SPDX-FileCopyrightText: Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 import math
@@ -17,12 +17,11 @@ from cucim.skimage.metrics import (
     peak_signal_noise_ratio,
 )
 
-np.random.seed(
-    5
-)  # need exact NumPy seed here. (Don't use CuPy as it won't be identical)
+# need exact NumPy RandomState(5) here (Don't use CuPy as it won't be identical)
+_cam_rng = np.random.RandomState(5)
 cam = cp.asarray(data.camera())
 sigma = 20.0
-noise = cp.asarray(sigma * np.random.randn(*cam.shape))
+noise = cp.asarray(sigma * _cam_rng.randn(*cam.shape))
 cam_noisy = cp.clip(cam + noise, 0, 255)
 cam_noisy = cam_noisy.astype(cam.dtype)
 
@@ -136,7 +135,7 @@ def test_nmi_different_sizes():
 
 @pytest.mark.parametrize("dtype", [cp.float16, cp.float32, cp.float64])
 def test_nmi_random(dtype):
-    rng = cp.random.default_rng()
+    rng = cp.random.default_rng(1234)
     random1 = rng.random((100, 100)).astype(dtype)
     random2 = rng.random((100, 100)).astype(dtype)
     nmi = normalized_mutual_information(random1, random2, bins=10)
@@ -145,7 +144,8 @@ def test_nmi_random(dtype):
 
 
 def test_nmi_random_3d():
-    random1, random2 = cp.random.random((2, 10, 100, 100))
+    rng = cp.random.default_rng(1234)
+    random1, random2 = rng.random((2, 10, 100, 100))
     assert_almost_equal(
         float(normalized_mutual_information(random1, random2, bins=10)),
         1,
