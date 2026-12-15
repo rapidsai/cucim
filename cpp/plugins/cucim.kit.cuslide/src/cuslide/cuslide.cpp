@@ -74,7 +74,16 @@ static bool CUCIM_ABI checker_is_valid(const char* file_name, const char* buf, s
 static CuCIMFileHandle_share CUCIM_ABI parser_open(const char* file_path)
 {
     auto tif = new cuslide::tiff::TIFF(file_path, O_RDONLY);
-    tif->construct_ifds();
+    try
+    {
+        tif->construct_ifds();
+    }
+    catch (...)
+    {
+        // Release the TIFF object (and close its file descriptor) before propagating the error.
+        delete tif;
+        throw;
+    }
     // Move the ownership of the file handle object to the caller (CuImage).
     auto handle_t = tif->file_handle();
     tif->file_handle() = nullptr;
