@@ -42,6 +42,7 @@ from ._regionprops_gpu_intensity_kernels import (
     regionprops_intensity_min_max,
     regionprops_intensity_std,
 )
+from ._regionprops_gpu_median import regionprops_intensity_median
 from ._regionprops_gpu_misc_kernels import (
     misc_deps,
     regionprops_euler,
@@ -107,6 +108,7 @@ __all__ = [
 
 # all properties from PROPS have been implemented
 PROPS_GPU = copy(PROPS)
+PROPS_GPU["intensity_median"] = "intensity_median"
 # extra properties not currently in scikit-image
 PROPS_GPU_EXTRA = {
     "axis_lengths": "axis_lengths",
@@ -319,13 +321,6 @@ def regionprops_dict(
     invalid_names = set(properties) - valid_names
     valid_names = list(valid_names)
 
-    # TODO(grelee): implement batch kernel for efficient intensity median
-    # computation.
-    if "intensity_median" in properties:
-        raise NotImplementedError(
-            "Batch computation of 'intensity_median' is not yet supported"
-        )
-
     # Use only the modern names internally, but keep list of mappings back to
     # any deprecated names in restore_legacy_names and use that at the end to
     # restore the requested deprecated property names.
@@ -443,6 +438,10 @@ def regionprops_dict(
                 )
 
     if has_intensity:
+        if "intensity_median" in requested_props:
+            out["intensity_median"] = regionprops_intensity_median(
+                label_image, intensity_image, out["num_pixels"]
+            )
         if "intensity_std" in required_props:
             # std also computes mean
             regionprops_intensity_std(
