@@ -27,6 +27,7 @@ intensity_deps["intensity_min"] = []
 intensity_deps["intensity_max"] = []
 intensity_deps["intensity_mean"] = ["num_pixels"]
 intensity_deps["intensity_std"] = ["num_pixels"]
+intensity_deps["intensity_median"] = ["num_pixels"]
 
 
 def _get_img_sums_code(
