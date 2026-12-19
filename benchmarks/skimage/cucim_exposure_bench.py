@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
@@ -135,6 +135,7 @@ if __name__ == "__main__":
         description="Benchmarking cuCIM exposure functions"
     )
     func_name_choices = [
+        "histogram",
         "equalize_adapthist",
         "cumulative_distribution",
         "equalize_hist",
