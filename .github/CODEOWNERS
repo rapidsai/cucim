@@ -3,6 +3,7 @@ cpp/               @rapidsai/cucim-cpp-codeowners
 python/nanobind    @rapidsai/cucim-cpp-codeowners @rapidsai/cucim-python-codeowners
 
 #python code owners
+notebooks/         @rapidsai/cucim-python-codeowners
 python/            @rapidsai/cucim-python-codeowners
 
 #cmake code owners
