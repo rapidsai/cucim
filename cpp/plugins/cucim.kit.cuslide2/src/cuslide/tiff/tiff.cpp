@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -929,38 +930,22 @@ void TIFF::_populate_ome_tiff_metadata(uint16_t ifd_count, void* metadata, std::
 
     ome_plane_to_ifd_.clear();
 
-    // Distinct IFD dimensions, largest first: index into this list is the resolution level.
-    std::vector<std::pair<uint32_t, uint32_t>> level_dims;
-    if (!pending_planes.empty())
+    // TiffData lists the full-resolution planes of the first image. Its pyramid is the
+    // SubIFDs of each plane; other IFDs in the file belong to other images (overview,
+    // label, further series) and are never resolution levels of this one.
+    bool has_subifd_pyramid = false;
+    for (const auto& [c, z, t, ifd_idx] : pending_planes)
     {
-        level_dims.reserve(ifds_.size());
-        for (const auto& ifd : ifds_)
+        ome_plane_to_ifd_[std::make_tuple(c, z, t, uint16_t{ 0 })] = ifd_idx;
+        const auto [parser_idx, local_ifd_idx] = global_to_parser_local_ifd_[ifd_idx];
+        const auto& parser = (parser_idx == 0) ? *nvimgcodec_parser_ : *companion_parsers_[parser_idx - 1];
+        const std::vector<uint32_t> subifds = parser.get_ifd(local_ifd_idx).subifds;
+        for (size_t k = 0; k < subifds.size(); ++k)
         {
-            std::pair<uint32_t, uint32_t> dim = { ifd->width(), ifd->height() };
-            if (std::find(level_dims.begin(), level_dims.end(), dim) == level_dims.end())
-            {
-                level_dims.emplace_back(dim);
-            }
+            ome_plane_to_ifd_[std::make_tuple(c, z, t, static_cast<uint16_t>(k + 1))] =
+                _ensure_global_ifd(parser_idx, subifds[k]);
         }
-        std::sort(level_dims.begin(), level_dims.end(), [](const auto& a, const auto& b) {
-            if (a.first != b.first)
-            {
-                return a.first > b.first;
-            }
-            return a.second > b.second;
-        });
-
-        auto level_for_ifd = [&level_dims, this](size_t ifd_idx) -> uint16_t {
-            const auto& ifd = ifds_[ifd_idx];
-            std::pair<uint32_t, uint32_t> dim = { ifd->width(), ifd->height() };
-            auto it = std::find(level_dims.begin(), level_dims.end(), dim);
-            return (it == level_dims.end()) ? 0 : static_cast<uint16_t>(std::distance(level_dims.begin(), it));
-        };
-
-        for (const auto& [c, z, t, ifd_idx] : pending_planes)
-        {
-            ome_plane_to_ifd_[std::make_tuple(c, z, t, level_for_ifd(ifd_idx))] = ifd_idx;
-        }
+        has_subifd_pyramid = has_subifd_pyramid || !subifds.empty();
     }
     has_ome_plane_index_ = !ome_plane_to_ifd_.empty();
 
@@ -985,25 +970,49 @@ void TIFF::_populate_ome_tiff_metadata(uint16_t ifd_count, void* metadata, std::
                 }
             }
         }
-        // OME TiffData entries enumerate the full-resolution planes only; pyramid
-        // sub-resolutions are additional IFDs the XML never references. Mapping planes
-        // alone therefore yields level 0 and drops every sub-resolution, making them
-        // unreachable through read_region(). Backfill the levels the plane index missed.
-        for (size_t level = 0; level < level_dims.size(); ++level)
+        // Files written before SubIFD pyramids store sub-resolutions as further top-level
+        // IFDs the XML never references. Take those, but only when they are downsamples
+        // of level 0, so that a label or another series is not reported as a level.
+        if (!has_subifd_pyramid && level_representative_ifd.count(0) != 0)
         {
-            const auto level_key = static_cast<uint16_t>(level);
-            if (level_representative_ifd.count(level_key) != 0)
+            std::set<size_t> plane_ifds;
+            for (const auto& [key, ifd_idx] : ome_plane_to_ifd_)
             {
-                continue;
+                plane_ifds.insert(ifd_idx);
             }
+            const auto& base = ifds_[level_representative_ifd[0]];
+            const uint64_t base_width = base->width();
+            const uint64_t base_height = base->height();
+            std::vector<std::pair<uint32_t, uint32_t>> level_dims;
+            std::map<std::pair<uint32_t, uint32_t>, size_t> ifd_for_dims;
             for (size_t ifd_idx = 0; ifd_idx < ifds_.size(); ++ifd_idx)
             {
-                if (ifds_[ifd_idx]->width() == level_dims[level].first &&
-                    ifds_[ifd_idx]->height() == level_dims[level].second)
+                const uint64_t width = ifds_[ifd_idx]->width();
+                const uint64_t height = ifds_[ifd_idx]->height();
+                if (plane_ifds.count(ifd_idx) != 0 || width == 0 || height == 0 || width >= base_width ||
+                    height >= base_height)
                 {
-                    level_representative_ifd[level_key] = ifd_idx;
-                    break;
+                    continue;
                 }
+                // Each dimension of a downsample is rounded separately, so the aspect
+                // ratio can drift by up to one pixel per axis.
+                const uint64_t cross_a = width * base_height;
+                const uint64_t cross_b = height * base_width;
+                const uint64_t drift = (cross_a > cross_b) ? cross_a - cross_b : cross_b - cross_a;
+                if (drift >= base_width + base_height)
+                {
+                    continue;
+                }
+                std::pair<uint32_t, uint32_t> dims = { static_cast<uint32_t>(width), static_cast<uint32_t>(height) };
+                if (ifd_for_dims.emplace(dims, ifd_idx).second)
+                {
+                    level_dims.push_back(dims);
+                }
+            }
+            std::sort(level_dims.begin(), level_dims.end(), std::greater<>());
+            for (size_t k = 0; k < level_dims.size(); ++k)
+            {
+                level_representative_ifd[static_cast<uint16_t>(k + 1)] = ifd_for_dims[level_dims[k]];
             }
         }
 

@@ -77,6 +77,13 @@ struct IfdInfo
     std::string codec;                       // Compression codec (jpeg, jpeg2k, deflate, etc.) - replace with int  : 0,1,2, for each codec type
     nvimgcodecCodeStream_t sub_code_stream;  // nvImageCodec code stream for this IFD
 
+    // SubIFDs (tag 330) are not in the top-level IFD chain that `index` counts, so
+    // nvImageCodec selects them by byte offset instead. Zero for top-level IFDs.
+    uint64_t bitstream_offset = 0;
+    int32_t parent = -1;                     // Parser position of the IFD owning this SubIFD
+    std::vector<uint64_t> subifd_offsets;    // SubIFD byte offsets of this IFD, in tag order
+    std::vector<uint32_t> subifds;           // Parser positions of the SubIFDs that parsed
+
     // Metadata fields (extracted from nvImageCodec metadata API)
     std::string image_description;           // ImageDescription TIFF tag (270)
 
@@ -109,6 +116,17 @@ struct IfdInfo
     IfdInfo(IfdInfo&&) = default;
     IfdInfo& operator=(IfdInfo&&) = default;
 };
+
+/**
+ * @brief Point a code stream view at one IFD of the file's main code stream
+ *
+ * nvImageCodec rejects a view that sets both a nonzero image index and a byte offset.
+ */
+inline void select_ifd(nvimgcodecCodeStreamView_t& view, const IfdInfo& ifd_info)
+{
+    view.image_idx = ifd_info.bitstream_offset ? 0 : ifd_info.index;
+    view.bitstream_offset = ifd_info.bitstream_offset;
+}
 
 /**
  * @brief TIFF file parser using nvImageCodec file-level API
@@ -440,6 +458,7 @@ struct IfdInfo {
         int format;
         std::vector<uint8_t> data;
     };
+    std::vector<uint32_t> subifds;
 };
 
 class TiffFileParser

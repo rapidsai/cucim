@@ -27,6 +27,7 @@
 #include <iterator>
 #include <thread>     // for std::thread::hardware_concurrency
 #include <type_traits>
+#include <unordered_set>
 
 #ifdef CUCIM_HAS_NVIMGCODEC
 #include <nvimgcodec.h>
@@ -748,19 +749,37 @@ bool TiffFileParser::parse_tiff_structure()
     int first_substream_status = 0;
     int first_image_info_status = 0;
 
-    // Get information for each IFD
+    // Top-level IFDs come first so their positions match the IFD numbers OME TiffData
+    // refers to; SubIFDs are appended as each parent reveals them.
+    struct PendingIfd
+    {
+        uint32_t index;
+        uint64_t bitstream_offset;
+        int32_t parent;
+    };
+    std::vector<PendingIfd> pending;
+    pending.reserve(num_ifds);
     for (uint32_t i = 0; i < num_ifds; ++i)
     {
+        pending.push_back({ i, 0, -1 });
+    }
+    std::unordered_set<uint64_t> visited_offsets;
+
+    for (size_t p = 0; p < pending.size(); ++p)
+    {
+        const PendingIfd entry = pending[p];
+        const uint32_t i = entry.index;
         IfdInfo ifd_info;
         ifd_info.index = i;
+        ifd_info.bitstream_offset = entry.bitstream_offset;
+        ifd_info.parent = entry.parent;
 
         // Create view for this IFD
         nvimgcodecCodeStreamView_t view{};
         view.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_VIEW;
         view.struct_size = sizeof(nvimgcodecCodeStreamView_t);
         view.struct_next = nullptr;
-        view.image_idx = i;  // Note: nvImageCodec uses 'image_idx' not 'image_index'
-        view.bitstream_offset = 0;
+        select_ifd(view, ifd_info);
         view.region.struct_type = NVIMGCODEC_STRUCTURE_TYPE_REGION;
         view.region.struct_size = sizeof(nvimgcodecRegion_t);
         view.region.struct_next = nullptr;
@@ -944,11 +963,45 @@ bool TiffFileParser::parse_tiff_structure()
             }
         }
 
+        nvimgcodecCodeStreamInfoTiffExt_t tiff_info{};
+        tiff_info.struct_type = NVIMGCODEC_STRUCTURE_TYPE_TIFF_CODE_STREAM_INFO;
+        tiff_info.struct_size = sizeof(nvimgcodecCodeStreamInfoTiffExt_t);
+        tiff_info.struct_next = nullptr;
+        nvimgcodecCodeStreamInfo_t ifd_stream_info{};
+        ifd_stream_info.struct_type = NVIMGCODEC_STRUCTURE_TYPE_CODE_STREAM_INFO;
+        ifd_stream_info.struct_size = sizeof(nvimgcodecCodeStreamInfo_t);
+        ifd_stream_info.struct_next = &tiff_info;
+        if (nvimgcodecCodeStreamGetCodeStreamInfo(ifd_info.sub_code_stream, &ifd_stream_info) ==
+            NVIMGCODEC_STATUS_SUCCESS)
+        {
+            if (tiff_info.ifd_offset != 0)
+            {
+                visited_offsets.insert(tiff_info.ifd_offset);
+            }
+            const uint32_t subifd_count =
+                std::min<uint32_t>(tiff_info.subifd_count, NVIMGCODEC_MAX_SUBIFD_OFFSETS);
+            ifd_info.subifd_offsets.assign(tiff_info.subifd_offsets, tiff_info.subifd_offsets + subifd_count);
+        }
+
+        const auto position = static_cast<int32_t>(ifd_infos_.size());
+        for (uint64_t offset : ifd_info.subifd_offsets)
+        {
+            // A malformed file can point a SubIFD back at an IFD already listed.
+            if (offset != 0 && visited_offsets.insert(offset).second)
+            {
+                pending.push_back({ 0, offset, position });
+            }
+        }
+        if (ifd_info.parent >= 0)
+        {
+            ifd_infos_[ifd_info.parent].subifds.push_back(static_cast<uint32_t>(position));
+        }
+
         ifd_infos_.push_back(std::move(ifd_info));
     }
 
     // Report parsing results
-    if (ifd_infos_.size() == num_ifds)
+    if (ifd_infos_.size() == pending.size())
     {
         #ifdef DEBUG
         cucim::print("✅ TIFF parser initialized with {} IFDs (all successful)\n", ifd_infos_.size());
@@ -958,10 +1011,10 @@ bool TiffFileParser::parse_tiff_structure()
     {
         #ifdef DEBUG
         cucim::print("⚠️  TIFF parser initialized with {} IFDs ({} out of {} total)\n",
-                  ifd_infos_.size(), ifd_infos_.size(), num_ifds);
+                  ifd_infos_.size(), ifd_infos_.size(), pending.size());
         #endif // DEBUG
         #ifdef DEBUG
-        cucim::print("   {} IFDs were skipped due to parsing errors\n", num_ifds - ifd_infos_.size());
+        cucim::print("   {} IFDs were skipped due to parsing errors\n", pending.size() - ifd_infos_.size());
         #endif // DEBUG
     }
 
