@@ -7,6 +7,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <format>
@@ -293,6 +294,8 @@ TIFF::TIFF(const cucim::filesystem::Path& file_path, int mode) : file_path_(file
     tiff_client_ = ::TIFFFdOpen(fd, file_path_cstr, "rm"); // Add 'm' to disable memory-mapped file
     if (tiff_client_ == nullptr)
     {
+        // libtiff does not close the file descriptor when TIFFFdOpen() fails.
+        ::close(fd);
         cucim_free(file_path_cstr);
         throw std::invalid_argument(std::format("Cannot load {}!", file_path));
     }
