@@ -91,7 +91,10 @@ extern "C" __global__ void cuRankFilterMultiBlock(IMAGE_T* src, IMAGE_T* dest,
                                                   int r0, int r1, int medPos_,
                                                   int rows, int cols) {
   __shared__ HIST_INT_T HCoarse[HIST_SIZE_COARSE];
-  __shared__ HIST_INT_T HCoarseScan[HIST_SIZE_FINE];
+  // holds the scan of HCoarse as well as of one row of HFine
+  __shared__ HIST_INT_T
+      HCoarseScan[HIST_SIZE_COARSE > HIST_SIZE_FINE ? HIST_SIZE_COARSE
+                                                    : HIST_SIZE_FINE];
   __shared__ HIST_INT_T HFine[HIST_SIZE_COARSE][HIST_SIZE_FINE];
 
   __shared__ int luc[HIST_SIZE_COARSE];

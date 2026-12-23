@@ -143,13 +143,8 @@ def test_median_hist_dtypes(
     elif int_dtype == cp.int8:
         img = rng.integers(-128, 128, shape, dtype=int).astype(cp.int8)
     elif int_dtype == cp.uint16:
-        if False:
-            # test with 12-bit range stored in 16-bit integers (e.g. DICOM)
-            img = rng.integers(0, 4096, shape, dtype=cp.uint16)
-        else:
-            # smaller dynamic range
-            #    (range 4096 fails only on CI, but couldn't reproduce locally)
-            img = rng.integers(0, 1024, shape, dtype=cp.uint16)
+        # test with 12-bit range stored in 16-bit integers (e.g. DICOM)
+        img = rng.integers(0, 4096, shape, dtype=cp.uint16)
     elif int_dtype == cp.int16:
         # chose a limited range of values to test 512 hist_size case
         img = rng.integers(-128, 384, shape, dtype=int).astype(cp.int16)
@@ -175,8 +170,6 @@ def test_median_hist_dtypes(
     assert_allclose(expected, out)
 
 
-# TODO: Determine source of isolated remote test failures when 16-bit range
-#       is > 1024. Could not reproduce locally.
 @pytest.mark.parametrize(
     "mode",
     [
@@ -195,31 +188,15 @@ def test_median_hist_dtypes(
         (cp.uint16, (0, 510)),
         (cp.uint16, (500, 550)),
         (cp.uint16, (0, 1024)),
-        pytest.param(
-            cp.uint16,
-            (0, 2048),
-            marks=pytest.mark.skip(reason="isolated failure on CI only"),
-        ),  # noqa
-        pytest.param(
-            cp.uint16,
-            (1024, 3185),
-            marks=pytest.mark.skip(reason="isolated failure on CI only"),
-        ),  # noqa
+        (cp.uint16, (0, 2048)),
+        (cp.uint16, (1024, 3185)),
         (cp.int16, (0, 256)),
         (cp.int16, (-15, 15)),
         (cp.int16, (128, 384)),
         (cp.int16, (-128, 384)),
         (cp.int16, (-400, 400)),
-        pytest.param(
-            cp.int16,
-            (-1024, 2048),
-            marks=pytest.mark.skip(reason="isolated failure on CI only"),
-        ),  # noqa
-        pytest.param(
-            cp.int16,
-            (150, 2048),
-            marks=pytest.mark.skip(reason="isolated failure on CI only"),
-        ),  # noqa
+        (cp.int16, (-1024, 2048)),
+        (cp.int16, (150, 2048)),
     ],
 )
 def test_median_hist_16bit_offsets(mode, footprint_shape, int_dtype, irange):
@@ -234,6 +211,23 @@ def test_median_hist_16bit_offsets(mode, footprint_shape, int_dtype, irange):
         # chose a limited range of values to test 512 hist_size case
         img = rng.integers(irange[0], irange[1], shape, dtype=int)
         img = img.astype(cp.int16)
+    out = median(
+        img, footprint, mode=mode, behavior="ndimage", algorithm="histogram"
+    )
+    expected = ndimage.median_filter(img, size=footprint.shape, mode=mode)
+    assert_allclose(expected, out)
+
+
+@pytest.mark.parametrize("mode", ["reflect", "nearest"])
+@pytest.mark.parametrize("bright_value", [2047, 4095])
+def test_median_hist_dark_image_with_bright_corner(mode, bright_value):
+    """Medians in the lowest coarse bins when there are more coarse bins
+    than fine bins (2048 bins or more)"""
+    footprint = cp.ones((15, 15), dtype=bool)
+    rng = cp.random.default_rng(123)
+    img = rng.integers(0, 96, (350, 407), dtype=cp.uint16)
+    img[:64, :64] = rng.integers(0, bright_value + 1, (64, 64), dtype=cp.uint16)
+    img[0, 0] = bright_value
     out = median(
         img, footprint, mode=mode, behavior="ndimage", algorithm="histogram"
     )
