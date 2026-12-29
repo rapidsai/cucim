@@ -108,10 +108,17 @@ version = {file = "src/cucim/VERSION"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["*.tests", "*.tests.*"]
+
+# MANIFEST.in also collects files under tests as data of their parent package.
+[tool.setuptools.exclude-package-data]
+"*" = ["tests/*"]
 
 [tool.pydistcheck]
 select = [
     "distro-too-large-compressed",
+    "expected-files",
+    "unexpected-files",
 ]
 
 # PyPI hard limit is 1GiB, but try to keep these as small as possible

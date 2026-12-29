@@ -11,6 +11,9 @@ rapids-logger "validate packages with 'pydistcheck'"
 # shellcheck disable=SC2116
 pydistcheck \
     --inspect \
+    --expected-files '!*/tests/*' \
+    --expected-files 'cucim/skimage/morphology/ball_decompositions.npy' \
+    --expected-files 'cucim/skimage/morphology/disk_decompositions.npy' \
     "$(echo "${wheel_dir_relative_path}"/*.whl)"
 
 rapids-logger "check for an auditwheel-vendored copy of libcucim"
