@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import math
@@ -207,7 +207,7 @@ def _check_shared_memory_requirement_bytes(
     """computes amount of shared memory required by cuRankFilterMultiBlock"""
     s = np.dtype(hist_dtype).itemsize
     shared_size = hist_size_coarse * s  # for HCoarse
-    shared_size += hist_size_fine * s  # for HCoarseScane
+    shared_size += max(hist_size_coarse, hist_size_fine) * s  # HCoarseScan
     shared_size += hist_size_coarse * hist_size_fine * s  # for HFine
     shared_size += hist_size_coarse * 4  # for luc
     shared_size += 12  # three more ints
